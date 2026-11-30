@@ -1,0 +1,276 @@
+// Copyright 2026 TiKV Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package locate
+
+import (
+	"context"
+	"sync"
+	"sync/atomic"
+	"testing"
+
+	"github.com/pingcap/kvproto/pkg/keyspacepb"
+	"github.com/pingcap/kvproto/pkg/metapb"
+	"github.com/stretchr/testify/require"
+	"github.com/tikv/client-go/v2/config/retry"
+	"github.com/tikv/client-go/v2/internal/apicodec"
+	"github.com/tikv/client-go/v2/internal/mockstore/mocktikv"
+	"github.com/tikv/client-go/v2/kv"
+	pd "github.com/tikv/pd/client"
+	"github.com/tikv/pd/client/clients/router"
+	"github.com/tikv/pd/client/opt"
+	"github.com/tikv/pd/client/pkg/caller"
+)
+
+func newAPIv2CodecPDClient(t *testing.T, rawPD pd.Client, id uint32, name string) (*CodecPDClient, apicodec.Codec) {
+	t.Helper()
+	codec, err := apicodec.NewCodecV2(apicodec.ModeTxn, &keyspacepb.KeyspaceMeta{
+		Keyspace: &keyspacepb.KeyspaceMeta_Id{Id: id},
+		Name:     name,
+	})
+	require.NoError(t, err)
+	return &CodecPDClient{Client: rawPD.WithCallerComponent("test-codec-pd"), codec: codec}, codec
+}
+
+type nonClosingTestPD struct {
+	pd.Client
+}
+
+func (nonClosingTestPD) Close() {}
+
+func (p nonClosingTestPD) WithCallerComponent(c caller.Component) pd.Client {
+	return nonClosingTestPD{Client: p.Client.WithCallerComponent(c)}
+}
+
+type countingTestPD struct {
+	pd.Client
+	getRegionCalls *atomic.Int32
+}
+
+func (c *countingTestPD) GetRegion(ctx context.Context, key []byte, opts ...opt.GetRegionOption) (*router.Region, error) {
+	c.getRegionCalls.Add(1)
+	return c.Client.GetRegion(ctx, key, opts...)
+}
+
+func (c *countingTestPD) WithCallerComponent(comp caller.Component) pd.Client {
+	return &countingTestPD{
+		Client:         c.Client.WithCallerComponent(comp),
+		getRegionCalls: c.getRegionCalls,
+	}
+}
+
+func TestSharedRegionCacheAPIv2CrossKeyspaceSharing(t *testing.T) {
+	mvccStore := mocktikv.MustNewMVCCStore()
+	defer func() { _ = mvccStore.Close() }()
+	cluster := mocktikv.NewCluster(mvccStore)
+	storeIDs, peerIDs, regionID, _ := mocktikv.BootstrapWithMultiStores(cluster, 2)
+	rawBasePD := mocktikv.NewPDClient(cluster)
+	defer rawBasePD.Close()
+
+	var getRegionCalls atomic.Int32
+	countingPD := &countingTestPD{
+		Client:         rawBasePD,
+		getRegionCalls: &getRegionCalls,
+	}
+
+	shared := NewSharedRegionCache(countingPD)
+	defer shared.Close()
+
+	ks1PD, codec1 := newAPIv2CodecPDClient(t, nonClosingTestPD{countingPD}, 101, "ks_101")
+	ks2PD, codec2 := newAPIv2CodecPDClient(t, nonClosingTestPD{countingPD}, 202, "ks_202")
+
+	view1 := shared.NewKeyspaceView(ks1PD)
+	view2 := shared.NewKeyspaceView(ks2PD)
+
+	bo := retry.NewBackofferWithVars(context.Background(), 5000, nil)
+
+	// 1. Initial single region ["", "") covers both keyspaces.
+	// view1 loads from PD once; view2 hits the shared physical cache with 0 extra PD RPCs.
+	loc1, err := view1.LocateKey(bo, []byte("alpha"))
+	require.NoError(t, err)
+	require.Equal(t, regionID, loc1.Region.GetID())
+	require.Empty(t, loc1.StartKey)
+	require.Empty(t, loc1.EndKey)
+	require.Equal(t, int32(1), getRegionCalls.Load())
+
+	loc2, err := view2.LocateKey(bo, []byte("alpha"))
+	require.NoError(t, err)
+	require.Equal(t, regionID, loc2.Region.GetID())
+	require.Empty(t, loc2.StartKey)
+	require.Empty(t, loc2.EndKey)
+	require.Equal(t, int32(1), getRegionCalls.Load(), "ks2 should hit shared cache populated by ks1")
+
+	// TryLocateKey and LocateEndKey("") also hit shared cache.
+	try1 := view1.TryLocateKey([]byte("beta"))
+	require.NotNil(t, try1)
+	require.Equal(t, regionID, try1.Region.GetID())
+	end1, err := view1.LocateEndKey(bo, []byte(""))
+	require.NoError(t, err)
+	require.Equal(t, regionID, end1.Region.GetID())
+	end2, err := view2.LocateEndKey(bo, nil)
+	require.NoError(t, err)
+	require.Equal(t, regionID, end2.Region.GetID())
+	require.Equal(t, int32(1), getRegionCalls.Load())
+
+	// RPCContext exposes decoded Meta boundaries for each view.
+	rpcCtx1, err := view1.GetTiKVRPCContext(bo, loc1.Region, kv.ReplicaReadLeader, 0)
+	require.NoError(t, err)
+	require.NotNil(t, rpcCtx1)
+	require.Empty(t, rpcCtx1.Meta.StartKey)
+	require.Empty(t, rpcCtx1.Meta.EndKey)
+	require.Equal(t, storeIDs[0], rpcCtx1.Store.StoreID())
+
+	// Leader update from view1 is immediately visible to view2.
+	newLeaderPeer := &metapb.Peer{Id: peerIDs[1], StoreId: storeIDs[1]}
+	view1.UpdateLeader(loc1.Region, newLeaderPeer, 0)
+	rpcCtx2, err := view2.GetTiKVRPCContext(bo, loc2.Region, kv.ReplicaReadLeader, 0)
+	require.NoError(t, err)
+	require.NotNil(t, rpcCtx2)
+	require.Equal(t, storeIDs[1], rpcCtx2.Store.StoreID())
+
+	// 2. Physically split inside ks1 at "m", at ks2 boundary, and inside ks2 at "k".
+	ks1MidPhys := codec1.EncodeRegionKey([]byte("m"))
+	ks2StartPhys, _ := codec2.EncodeRegionRange(nil, nil)
+	ks2MidPhys := codec2.EncodeRegionKey([]byte("k"))
+
+	r1MidID, r1MidPeers := cluster.AllocID(), cluster.AllocIDs(2)
+	cluster.SplitRaw(regionID, r1MidID, ks1MidPhys, r1MidPeers, r1MidPeers[0])
+	r2StartID, r2StartPeers := cluster.AllocID(), cluster.AllocIDs(2)
+	cluster.SplitRaw(r1MidID, r2StartID, ks2StartPhys, r2StartPeers, r2StartPeers[0])
+	r2MidID, r2MidPeers := cluster.AllocID(), cluster.AllocIDs(2)
+	cluster.SplitRaw(r2StartID, r2MidID, ks2MidPhys, r2MidPeers, r2MidPeers[0])
+
+	// Boundary OnRegionEpochNotMatch (clamped StartKey or EndKey empty) must invalidate
+	// the old entry in shared cache so subsequent lookups reload exact physical boundaries.
+	retryReq, err := view1.OnRegionEpochNotMatch(bo, rpcCtx1, []*metapb.Region{
+		{
+			Id:          regionID,
+			StartKey:    nil, // clamped boundary
+			EndKey:      []byte("m"),
+			RegionEpoch: &metapb.RegionEpoch{ConfVer: 1, Version: 2},
+		},
+	})
+	require.NoError(t, err)
+	require.False(t, retryReq)
+
+	// LocateKeyRange on ks1 sees exact decoded ranges ["", "m") and ["m", "").
+	ks1Locs, err := view1.LocateKeyRange(bo, nil, nil)
+	require.NoError(t, err)
+	require.Len(t, ks1Locs, 2)
+	require.Empty(t, ks1Locs[0].StartKey)
+	require.Equal(t, []byte("m"), ks1Locs[0].EndKey)
+	require.Equal(t, []byte("m"), ks1Locs[1].StartKey)
+	require.Empty(t, ks1Locs[1].EndKey)
+
+	// LocateKeyRange on ks2 sees exact decoded ranges ["", "k") and ["k", "").
+	ks2Locs, err := view2.LocateKeyRange(bo, nil, nil)
+	require.NoError(t, err)
+	require.Len(t, ks2Locs, 2)
+	require.Empty(t, ks2Locs[0].StartKey)
+	require.Equal(t, []byte("k"), ks2Locs[0].EndKey)
+	require.Equal(t, []byte("k"), ks2Locs[1].StartKey)
+	require.Empty(t, ks2Locs[1].EndKey)
+
+	// LocateEndKey("m") on ks1 selects the region ending at "m" (inclusive end).
+	endMid, err := view1.LocateEndKey(bo, []byte("m"))
+	require.NoError(t, err)
+	require.Equal(t, ks1Locs[0].Region, endMid.Region)
+	require.Equal(t, []byte("m"), endMid.EndKey)
+
+	// LocateEndKey("") on ks1 selects the last region of ks1 (not ks2!).
+	endLast, err := view1.LocateEndKey(bo, []byte(""))
+	require.NoError(t, err)
+	require.Equal(t, ks1Locs[1].Region, endLast.Region)
+	require.Equal(t, []byte("m"), endLast.StartKey)
+	require.Empty(t, endLast.EndKey)
+
+	// BatchLocateKeyRanges & LoadRegionsInKeyRange return properly decoded regions.
+	batchLocs, err := view2.BatchLocateKeyRanges(bo, []kv.KeyRange{
+		{StartKey: []byte("a"), EndKey: []byte("z")},
+	})
+	require.NoError(t, err)
+	require.Len(t, batchLocs, 2)
+	require.Equal(t, []byte("k"), batchLocs[0].EndKey)
+	require.Equal(t, []byte("k"), batchLocs[1].StartKey)
+
+	loadedRegs, err := view2.LoadRegionsInKeyRange(bo, nil, nil)
+	require.NoError(t, err)
+	require.Len(t, loadedRegs, 2)
+	require.Empty(t, loadedRegs[0].StartKey())
+	require.Equal(t, []byte("k"), loadedRegs[0].EndKey())
+	require.Equal(t, []byte("k"), loadedRegs[1].StartKey())
+	require.Empty(t, loadedRegs[1].EndKey())
+
+	// 3. Interior OnRegionEpochNotMatch (both StartKey and EndKey non-empty) losslessly
+	// re-encodes and inserts into shared cache.
+	ks1InnerA := codec1.EncodeRegionKey([]byte("c"))
+	ks1InnerB := codec1.EncodeRegionKey([]byte("g"))
+	rInner1ID, rInner1Peers := cluster.AllocID(), cluster.AllocIDs(2)
+	cluster.SplitRaw(regionID, rInner1ID, ks1InnerA, rInner1Peers, rInner1Peers[0])
+	rInner2ID, rInner2Peers := cluster.AllocID(), cluster.AllocIDs(2)
+	cluster.SplitRaw(rInner1ID, rInner2ID, ks1InnerB, rInner2Peers, rInner2Peers[0])
+
+	// Trigger interior epoch update directly via OnRegionEpochNotMatch for ["c", "g").
+	rInner1Meta, _ := cluster.GetRegion(rInner1ID)
+	innerCtx, err := view1.GetTiKVRPCContext(bo, ks1Locs[0].Region, kv.ReplicaReadLeader, 0)
+	require.NoError(t, err)
+	require.NotNil(t, innerCtx)
+	retryReq, err = view1.OnRegionEpochNotMatch(bo, innerCtx, []*metapb.Region{
+		{
+			Id:          rInner1Meta.GetId(),
+			StartKey:    []byte("c"),
+			EndKey:      []byte("g"),
+			RegionEpoch: rInner1Meta.GetRegionEpoch(),
+			Peers:       rInner1Meta.GetPeers(),
+		},
+	})
+	require.NoError(t, err)
+	require.False(t, retryReq)
+
+	// Verify ["c", "g") is now cached in shared cache and hits via TryLocateKey.
+	hitInner := view1.TryLocateKey([]byte("e"))
+	require.NotNil(t, hitInner)
+	require.Equal(t, rInner1ID, hitInner.Region.GetID())
+	require.Equal(t, []byte("c"), hitInner.StartKey)
+	require.Equal(t, []byte("g"), hitInner.EndKey)
+
+	// 4. Concurrent lookups from both views + closing view1 keeps shared & view2 alive.
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 20; j++ {
+				l, e := view1.LocateKey(bo, []byte("e"))
+				require.NoError(t, e)
+				require.Equal(t, rInner1ID, l.Region.GetID())
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 20; j++ {
+				l, e := view2.LocateKey(bo, []byte("z"))
+				require.NoError(t, e)
+				require.Equal(t, r2MidID, l.Region.GetID())
+			}
+		}()
+	}
+	wg.Wait()
+
+	view1.Close()
+	require.False(t, shared.IsBackgroundRunnerClosed(), "closing a keyspace view must not close shared RegionCache")
+	locAfterClose, err := view2.LocateKey(bo, []byte("z"))
+	require.NoError(t, err)
+	require.Equal(t, r2MidID, locAfterClose.Region.GetID())
+}

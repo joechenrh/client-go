@@ -76,6 +76,7 @@ import (
 	clientv3 "go.etcd.io/etcd/client/v3"
 	atomicutil "go.uber.org/atomic"
 	"go.uber.org/zap"
+	"golang.org/x/sync/singleflight"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/keepalive"
@@ -198,6 +199,13 @@ type KVStore struct {
 
 	// storeID -> *storeCacheRefreshTask, used to merge in-flight cache refreshes.
 	refreshTasks sync.Map
+
+	preInit                  kvStorePreInitOptions
+	sharedOracle             bool
+	sharedPDHTTPClient       bool
+	sharedSafeTS             *SharedSafeTSCache
+	lazyTxnSafePoint         bool
+	txnSafePointRefreshGroup singleflight.Group
 }
 
 var _ Storage = (*KVStore)(nil)
@@ -258,6 +266,24 @@ func (s *KVStore) CheckVisibility(startTS uint64) error {
 	s.gcStateCacheMu.RUnlock()
 	diff := time.Since(lastCacheTime)
 
+	if s.lazyTxnSafePoint && diff > pollTxnSafePointInterval {
+		_, _, _ = s.txnSafePointRefreshGroup.Do("refresh", func() (any, error) {
+			ctx, cancel := context.WithTimeout(s.ctx, 5*time.Second)
+			defer cancel()
+			txnSafePoint, err := s.loadTxnSafePoint(ctx)
+			if err != nil {
+				return nil, err
+			}
+			s.UpdateTxnSafePointCache(txnSafePoint, time.Now())
+			return nil, nil
+		})
+		s.gcStateCacheMu.RLock()
+		lastCacheTime = s.gcStateCacheMu.lastCacheTime
+		cachedTxnSafePoint = s.gcStateCacheMu.cachedTxnSafePoint
+		s.gcStateCacheMu.RUnlock()
+		diff = time.Since(lastCacheTime)
+	}
+
 	if diff > (GcStateCacheInterval - gcCPUTimeInaccuracyBound) {
 		return tikverr.NewErrPDServerTimeout("start timestamp may fall behind safe point")
 	}
@@ -291,6 +317,11 @@ func WithPool(gp Pool) Option {
 // PD and less staleness on reads, and vice versa.
 func WithUpdateInterval(updateInterval time.Duration) Option {
 	return func(o *KVStore) {
+		if o.oracle == nil {
+			o.preInit.hasOracleUpdateInterval = true
+			o.preInit.oracleUpdateInterval = updateInterval
+			return
+		}
 		err := o.oracle.SetLowResolutionTimestampUpdateInterval(updateInterval)
 		if err != nil {
 			panic(err)
@@ -359,29 +390,13 @@ func NewKVStore(
 	tikvclient Client,
 	opt ...Option,
 ) (_ *KVStore, retErr error) {
-	o, err := oracles.NewPdOracle(pdClient, &oracles.PDOracleOptions{
-		UpdateInterval: defaultOracleUpdateInterval,
-	})
-	if err != nil {
-		return nil, err
-	}
-	defer func() {
-		if retErr != nil {
-			o.Close()
-		}
-	}()
 	ctx, cancel := context.WithCancel(context.Background())
-	regionCache := locate.NewRegionCache(pdClient, locate.WithRequestHealthFeedbackCallback(func(ctx context.Context, addr string) error {
-		return requestHealthFeedbackFromKVClient(ctx, addr, tikvclient)
-	}))
 	codec := pdClient.(*CodecPDClient).GetCodec()
 	etcdAddrs, etcdTlsCfg := spkv.extractConnectionInfo()
 	store := &KVStore{
 		clusterID:                    pdClient.GetClusterID(context.TODO()),
 		uuid:                         uuid,
-		oracle:                       o,
 		pdClient:                     pdClient.WithCallerComponent("kv-store"),
-		regionCache:                  regionCache,
 		kv:                           spkv,
 		gcStatesClient:               pdClient.GetGCStatesClient(uint32(codec.GetKeyspaceID())),
 		compatibleTxnSafePointLoader: newCompatibleTxnSafePointLoader(codec, etcdAddrs, etcdTlsCfg),
@@ -390,12 +405,58 @@ func NewKVStore(
 		cancel:                       cancel,
 		gP:                           NewSpool(128, 10*time.Second),
 	}
+	loadOption(store, opt...)
+
+	if store.preInit.sharedPDHTTPClient != nil {
+		store.pdHttpClient = store.preInit.sharedPDHTTPClient
+		store.sharedPDHTTPClient = true
+	}
+	store.sharedSafeTS = store.preInit.sharedSafeTS
+	store.lazyTxnSafePoint = store.preInit.lazyTxnSafePoint
+
+	var o oracle.Oracle
+	if store.preInit.sharedOracle != nil {
+		o = store.preInit.sharedOracle
+		store.sharedOracle = true
+	} else {
+		var err error
+		o, err = oracles.NewPdOracle(pdClient, &oracles.PDOracleOptions{
+			UpdateInterval: defaultOracleUpdateInterval,
+		})
+		if err != nil {
+			cancel()
+			return nil, err
+		}
+		if store.preInit.hasOracleUpdateInterval {
+			if err := o.SetLowResolutionTimestampUpdateInterval(store.preInit.oracleUpdateInterval); err != nil {
+				o.Close()
+				cancel()
+				panic(err)
+			}
+		}
+	}
+	store.oracle = o
 	defer func() {
 		if retErr != nil {
-			regionCache.Close()
+			if !store.sharedOracle {
+				store.oracle.Close()
+			}
+			if store.regionCache != nil {
+				store.regionCache.Close()
+			}
 			cancel()
 		}
 	}()
+
+	var regionCache *locate.RegionCache
+	if store.preInit.sharedRegionCache != nil {
+		regionCache = store.preInit.sharedRegionCache.NewKeyspaceView(pdClient)
+	} else {
+		regionCache = locate.NewRegionCache(pdClient, locate.WithRequestHealthFeedbackCallback(func(ctx context.Context, addr string) error {
+			return requestHealthFeedbackFromKVClient(ctx, addr, tikvclient)
+		}))
+	}
+	store.regionCache = regionCache
 
 	txnSafePoint, err := store.loadTxnSafePoint(context.Background())
 	if intest.InTest {
@@ -408,14 +469,20 @@ func NewKVStore(
 	}
 	store.UpdateTxnSafePointCache(txnSafePoint, time.Now())
 	store.clientMu.client = client.NewReqCollapse(client.NewInterceptedClient(tikvclient))
-	store.clientMu.client.SetEventListener(regionCache.GetClientEventListener())
+	if store.preInit.sharedRegionCache == nil {
+		store.clientMu.client.SetEventListener(regionCache.GetClientEventListener())
+	}
 
 	store.lockResolver = txnlock.NewLockResolver(store)
-	loadOption(store, opt...)
 
-	store.wg.Add(2)
-	go store.runTxnSafePointUpdater()
-	go store.safeTSUpdater()
+	if !store.lazyTxnSafePoint {
+		store.wg.Add(1)
+		go store.runTxnSafePointUpdater()
+	}
+	if store.sharedSafeTS == nil {
+		store.wg.Add(1)
+		go store.safeTSUpdater()
+	}
 
 	return store, nil
 }
@@ -540,7 +607,9 @@ func (s *KVStore) Close() error {
 	s.stopRefreshTasks()
 	s.wg.Wait()
 
-	s.oracle.Close()
+	if !s.sharedOracle {
+		s.oracle.Close()
+	}
 	if s.txnLatches != nil {
 		s.txnLatches.Close()
 	}
@@ -553,7 +622,7 @@ func (s *KVStore) Close() error {
 		return err
 	}
 
-	if s.pdHttpClient != nil {
+	if s.pdHttpClient != nil && !s.sharedPDHTTPClient {
 		s.pdHttpClient.Close()
 	}
 	if _, err := util.EvalFailpoint("checkRegionCacheClosedBeforePDClose"); err == nil && !s.regionCache.IsBackgroundRunnerClosed() {
@@ -726,6 +795,9 @@ func (s *KVStore) GetTiKVClient() (client Client) {
 
 // GetMinSafeTS return the minimal safeTS of the storage with given txnScope.
 func (s *KVStore) GetMinSafeTS(txnScope string) uint64 {
+	if s.sharedSafeTS != nil {
+		return s.sharedSafeTS.GetMinSafeTS(txnScope)
+	}
 	if val, ok := s.minSafeTS.Load(txnScope); ok {
 		return val.(uint64)
 	}

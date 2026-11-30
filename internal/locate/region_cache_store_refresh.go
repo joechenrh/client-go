@@ -29,6 +29,12 @@ type WorkStoreMatch struct {
 // It does not call isValid()/checkRegionCacheTTL, so it will not renew TTL.
 // Unlike CollectWorkStoreMatches it does not copy keys or peers.
 func (c *RegionCache) CountWorkStoreMatches(storeID uint64) int {
+	if c.shared != nil {
+		if !c.isV2View() {
+			return c.shared.CountWorkStoreMatches(storeID)
+		}
+		return len(c.CollectWorkStoreMatches(storeID))
+	}
 	if storeID == 0 {
 		return 0
 	}
@@ -54,6 +60,23 @@ func (c *RegionCache) CountWorkStoreMatches(storeID uint64) int {
 
 // CollectWorkStoreMatches snapshots unexpired cache entries whose working TiKV is storeID.
 func (c *RegionCache) CollectWorkStoreMatches(storeID uint64) []WorkStoreMatch {
+	if c.shared != nil {
+		raw := c.shared.CollectWorkStoreMatches(storeID)
+		if c.codec == nil {
+			return raw
+		}
+		out := make([]WorkStoreMatch, 0, len(raw))
+		for _, m := range raw {
+			start, end, err := c.codec.DecodeRegionRange(m.StartKey, m.EndKey)
+			if err != nil {
+				continue
+			}
+			m.StartKey = start
+			m.EndKey = end
+			out = append(out, m)
+		}
+		return out
+	}
 	if storeID == 0 {
 		return nil
 	}
@@ -129,10 +152,19 @@ func (c *RegionCache) WorkStoreMatchOnStore(id RegionVerID, storeID uint64) (Wor
 	if store == nil || peer == nil || store.StoreID() != storeID {
 		return WorkStoreMatch{}, false
 	}
+	start := append([]byte(nil), r.StartKey()...)
+	end := append([]byte(nil), r.EndKey()...)
+	if c.shared != nil && c.codec != nil {
+		decodedStart, decodedEnd, err := c.codec.DecodeRegionRange(start, end)
+		if err != nil {
+			return WorkStoreMatch{}, false
+		}
+		start, end = decodedStart, decodedEnd
+	}
 	return WorkStoreMatch{
 		Region:   r.VerID(),
-		StartKey: append([]byte(nil), r.StartKey()...),
-		EndKey:   append([]byte(nil), r.EndKey()...),
+		StartKey: start,
+		EndKey:   end,
 		Peer:     protoClonePeer(peer),
 		Addr:     store.GetAddr(),
 		Epoch:    protoCloneEpoch(r.meta.GetRegionEpoch()),
@@ -168,6 +200,21 @@ func (c *RegionCache) ClassifyWorkStore(id RegionVerID, storeID uint64) WorkStor
 // number of cached regions and K is the number of regions visited in the range.
 // Only the returned boundary is copied; no full-cache snapshot or sort is needed.
 func (c *RegionCache) WorkStoreRangeStatus(startKey, endKey []byte, storeID uint64) (coveredTo []byte, complete, resolved bool) {
+	if c.shared != nil {
+		encStart, encEnd := c.encodeRangeForShared(startKey, endKey)
+		rawCoveredTo, comp, res := c.shared.WorkStoreRangeStatus(encStart, encEnd, storeID)
+		if c.codec == nil {
+			return rawCoveredTo, comp, res
+		}
+		if comp && len(endKey) == 0 {
+			return nil, comp, res
+		}
+		_, decEnd, err := c.codec.DecodeRegionRange(encStart, rawCoveredTo)
+		if err != nil {
+			return append([]byte(nil), startKey...), comp, res
+		}
+		return decEnd, comp, res
+	}
 	now := time.Now().Unix()
 	c.mu.RLock()
 	defer c.mu.RUnlock()

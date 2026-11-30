@@ -683,6 +683,7 @@ func (r *bgRunner) scheduleWithTrigger(f func(context.Context, time.Time) bool, 
 // All public methods of this struct should be thread-safe, unless explicitly pointed out or the method is for testing
 // purposes only.
 type RegionCache struct {
+	shared           *RegionCache
 	pdClient         pd.Client
 	codec            apicodec.Codec
 	enableForwarding bool
@@ -802,6 +803,10 @@ func NewTestRegionCache() *RegionCache {
 
 // clear clears all cached data in the RegionCache. It's only used in tests.
 func (c *RegionCache) clear() {
+	if c.shared != nil {
+		c.shared.clear()
+		return
+	}
 	c.mu.refresh(nil)
 	c.stores.clear()
 }
@@ -813,6 +818,9 @@ func (c *RegionCache) insertRegionToCache(cachedRegion *Region, invalidateOldReg
 
 // Close releases region cache's resource.
 func (c *RegionCache) Close() {
+	if c.shared != nil {
+		return
+	}
 	c.bg.shutdown(true)
 }
 
@@ -944,6 +952,9 @@ func WithMatchStores(stores []uint64) StoreSelectorOption {
 // GetTiKVRPCContext returns RPCContext for a region. If it returns nil, the region
 // must be out of date and already dropped from cache.
 func (c *RegionCache) GetTiKVRPCContext(bo *retry.Backoffer, id RegionVerID, replicaRead kv.ReplicaReadType, followerStoreSeed uint32, opts ...StoreSelectorOption) (*RPCContext, error) {
+	if c.shared != nil {
+		return c.getTiKVRPCContextShared(bo, id, replicaRead, followerStoreSeed, opts...)
+	}
 	cachedRegion := c.GetCachedRegionWithRLock(id)
 	if !cachedRegion.isValid() {
 		return nil, nil
@@ -1035,6 +1046,9 @@ func (c *RegionCache) GetTiKVRPCContext(bo *retry.Backoffer, id RegionVerID, rep
 // Caller may use `nonPendingStores` first, this can avoid task need to wait tiflash replica syncing from tikv.
 // But if all tiflash peers are pending(len(nonPendingStores) == 0), use `allStores` is also ok.
 func (c *RegionCache) GetAllValidTiFlashStores(id RegionVerID, currentStore *Store, labelFilter LabelFilter) ([]uint64, []uint64) {
+	if c.shared != nil {
+		return c.shared.GetAllValidTiFlashStores(id, currentStore, labelFilter)
+	}
 	// set the cap to 2 because usually, TiFlash table will have 2 replicas
 	allStores := make([]uint64, 0, 2)
 	nonPendingStores := make([]uint64, 0, 2)
@@ -1080,6 +1094,9 @@ func (c *RegionCache) GetAllValidTiFlashStores(id RegionVerID, currentStore *Sto
 // TiFlashRPCContextUnavailableDetail explains why the region cannot access TiFlash.
 // `loadBalance` is an option. For batch cop, it is pointless and might cause try the failed store repeatly.
 func (c *RegionCache) GetTiFlashRPCContext(bo *retry.Backoffer, id RegionVerID, loadBalance bool, labelFilter LabelFilter) (*RPCContext, TiFlashRPCContextUnavailableDetail, error) {
+	if c.shared != nil {
+		return c.getTiFlashRPCContextShared(bo, id, loadBalance, labelFilter)
+	}
 
 	cachedRegion := c.GetCachedRegionWithRLock(id)
 	if !cachedRegion.isValid() {
@@ -1335,6 +1352,9 @@ func (l *KeyLocation) clampBucketToRegion(bucket *Bucket) *Bucket {
 // LocateKeyRange lists region and range that key in [start_key,end_key).
 // Regions without leader won't be returned.
 func (c *RegionCache) LocateKeyRange(bo *retry.Backoffer, startKey, endKey []byte) ([]*KeyLocation, error) {
+	if c.shared != nil {
+		return c.locateKeyRangeShared(bo, startKey, endKey)
+	}
 	var res []*KeyLocation
 	for {
 		// 1. find regions from cache
@@ -1405,6 +1425,9 @@ func WithNeedRegionHasLeaderPeer() BatchLocateKeyRangesOpt {
 
 // BatchLocateKeyRanges lists regions in the given ranges.
 func (c *RegionCache) BatchLocateKeyRanges(bo *retry.Backoffer, keyRanges []kv.KeyRange, opts ...BatchLocateKeyRangesOpt) ([]*KeyLocation, error) {
+	if c.shared != nil {
+		return c.batchLocateKeyRangesShared(bo, keyRanges, opts...)
+	}
 	ctx := bo.GetCtx()
 	traceEnabled := trace.IsCategoryEnabled(trace.CategoryRegionCache)
 	if traceEnabled {
@@ -1732,6 +1755,9 @@ func formatKeyLocationsField(name string, locations []*KeyLocation) zap.Field {
 
 // LocateKey searches for the region and range that the key is located.
 func (c *RegionCache) LocateKey(bo *retry.Backoffer, key []byte) (*KeyLocation, error) {
+	if c.shared != nil {
+		return c.locateKeyShared(bo, key)
+	}
 	r, err := c.findRegionByKey(bo, key, false)
 	if err != nil {
 		return nil, err
@@ -1746,6 +1772,9 @@ func (c *RegionCache) LocateKey(bo *retry.Backoffer, key []byte) (*KeyLocation, 
 
 // TryLocateKey searches for the region and range that the key is located, but return nil when region miss or invalid.
 func (c *RegionCache) TryLocateKey(key []byte) *KeyLocation {
+	if c.shared != nil {
+		return c.tryLocateKeyShared(key)
+	}
 	r := c.tryFindRegionByKey(key, false)
 	if r == nil {
 		return nil
@@ -1761,6 +1790,9 @@ func (c *RegionCache) TryLocateKey(key []byte) *KeyLocation {
 // LocateEndKey searches for the region and range that the key is located.
 // Unlike LocateKey, start key of a region is exclusive and end key is inclusive.
 func (c *RegionCache) LocateEndKey(bo *retry.Backoffer, key []byte) (*KeyLocation, error) {
+	if c.shared != nil {
+		return c.locateEndKeyShared(bo, key)
+	}
 	r, err := c.findRegionByKey(bo, key, true)
 	if err != nil {
 		return nil, err
@@ -1842,6 +1874,10 @@ func (c *RegionCache) tryFindRegionByKey(key []byte, isEndKey bool) (r *Region) 
 
 // OnSendFailForTiFlash handles send request fail logic for tiflash.
 func (c *RegionCache) OnSendFailForTiFlash(bo *retry.Backoffer, store *Store, region RegionVerID, prev *metapb.Region, scheduleReload bool, err error, skipSwitchPeerLog bool) {
+	if c.shared != nil {
+		c.shared.OnSendFailForTiFlash(bo, store, region, prev, scheduleReload, err, skipSwitchPeerLog)
+		return
+	}
 	r := c.GetCachedRegionWithRLock(region)
 	if r == nil {
 		return
@@ -1904,6 +1940,10 @@ func (c *RegionCache) markRegionNeedBeRefill(s *Store, storeIdx int, rs *regionS
 
 // OnSendFail handles send request fail logic.
 func (c *RegionCache) OnSendFail(bo *retry.Backoffer, ctx *RPCContext, scheduleReload bool, err error) {
+	if c.shared != nil {
+		c.shared.OnSendFail(bo, ctx, scheduleReload, err)
+		return
+	}
 	metrics.RegionCacheCounterWithSendFail.Inc()
 	r := c.GetCachedRegionWithRLock(ctx.Region)
 	if r == nil {
@@ -1955,6 +1995,9 @@ func (c *RegionCache) OnSendFail(bo *retry.Backoffer, ctx *RPCContext, scheduleR
 // This is useful for diagnostics when cache may be stale or incorrect.
 // The loaded region will NOT be inserted into cache.
 func (c *RegionCache) LocateRegionByIDFromPD(bo *retry.Backoffer, regionID uint64) (*KeyLocation, error) {
+	if c.shared != nil {
+		return c.locateRegionByIDFromPDShared(bo, regionID)
+	}
 	r, err := c.loadRegionByID(bo, regionID)
 	if err != nil {
 		return nil, err
@@ -1970,6 +2013,9 @@ func (c *RegionCache) LocateRegionByIDFromPD(bo *retry.Backoffer, regionID uint6
 
 // LocateRegionByID searches for the region with ID.
 func (c *RegionCache) LocateRegionByID(bo *retry.Backoffer, regionID uint64) (*KeyLocation, error) {
+	if c.shared != nil {
+		return c.locateRegionByIDShared(bo, regionID)
+	}
 	r, expired := c.searchCachedRegionByID(regionID)
 	if r != nil && !expired {
 		if flags := r.resetSyncFlags(needReloadOnAccess | needDelayedReloadReady); flags > 0 {
@@ -2084,6 +2130,9 @@ func (c *RegionCache) LoadRegionsInKeyRange(bo *retry.Backoffer, startKey, endKe
 // BatchLoadRegionsWithKeyRange loads at most given numbers of regions to the RegionCache,
 // within the given key range from the startKey to endKey. Returns the loaded regions.
 func (c *RegionCache) BatchLoadRegionsWithKeyRange(bo *retry.Backoffer, startKey []byte, endKey []byte, count int) (regions []*Region, err error) {
+	if c.shared != nil {
+		return c.batchLoadRegionsWithKeyRangeShared(bo, startKey, endKey, count)
+	}
 	regions, err = c.scanRegions(bo, startKey, endKey, count, true)
 	if err != nil {
 		return
@@ -2110,6 +2159,9 @@ func (c *RegionCache) BatchLoadRegionsWithKeyRange(bo *retry.Backoffer, startKey
 // BatchLoadRegionsWithKeyRanges loads at most given numbers of regions to the RegionCache,
 // within the given key range from the key ranges. Returns the loaded regions.
 func (c *RegionCache) BatchLoadRegionsWithKeyRanges(bo *retry.Backoffer, keyRanges []router.KeyRange, count int, opts ...BatchLocateKeyRangesOpt) (regions []*Region, err error) {
+	if c.shared != nil {
+		return c.batchLoadRegionsWithKeyRangesShared(bo, keyRanges, count, opts...)
+	}
 	if len(keyRanges) == 0 {
 		return nil, nil
 	}
@@ -2801,6 +2853,9 @@ func (c *RegionCache) handleRegionInfos(bo *retry.Backoffer, regionsInfo []*rout
 
 // GetCachedRegionWithRLock returns region with lock.
 func (c *RegionCache) GetCachedRegionWithRLock(regionID RegionVerID) (r *Region) {
+	if c.shared != nil {
+		return c.shared.GetCachedRegionWithRLock(regionID)
+	}
 	c.mu.RLock()
 	r = c.mu.regions[regionID]
 	c.mu.RUnlock()
@@ -2867,6 +2922,14 @@ func (c *RegionCache) getProxyStore(region *Region, store *Store, rs *regionStor
 
 // OnBucketVersionNotMatch removes the old buckets meta if the version is stale.
 func (c *RegionCache) OnBucketVersionNotMatch(ctx *RPCContext, version uint64, keys [][]byte) {
+	if c.shared != nil {
+		if c.codec == nil {
+			c.shared.OnBucketVersionNotMatch(ctx, version, keys)
+			return
+		}
+		c.shared.UpdateBucketsIfNeeded(ctx.Region, 0, version)
+		return
+	}
 	r := c.GetCachedRegionWithRLock(ctx.Region)
 	if r == nil {
 		return
@@ -2888,6 +2951,9 @@ func (c *RegionCache) OnBucketVersionNotMatch(ctx *RPCContext, version uint64, k
 // OnRegionEpochNotMatch removes the old region and inserts new regions into the cache.
 // It returns whether retries the request because it's possible the region epoch is ahead of TiKV's due to slow appling.
 func (c *RegionCache) OnRegionEpochNotMatch(bo *retry.Backoffer, ctx *RPCContext, currentRegions []*metapb.Region) (bool, error) {
+	if c.shared != nil {
+		return c.onRegionEpochNotMatchShared(bo, ctx, currentRegions)
+	}
 	if len(currentRegions) == 0 {
 		c.InvalidateCachedRegionWithReason(ctx.Region, EpochNotMatch)
 		return false, nil
@@ -3023,6 +3089,10 @@ func (c *RegionCache) InvalidateTiFlashComputeStores() {
 // UpdateBucketsIfNeeded queries PD to update the buckets of the region in the cache if
 // the latestBucketsVer is newer than the cached one.
 func (c *RegionCache) UpdateBucketsIfNeeded(regionID RegionVerID, requestBucketsVer uint64, latestBucketsVer uint64) {
+	if c.shared != nil {
+		c.shared.UpdateBucketsIfNeeded(regionID, requestBucketsVer, latestBucketsVer)
+		return
+	}
 	r := c.GetCachedRegionWithRLock(regionID)
 	if r == nil {
 		return
@@ -3493,6 +3563,10 @@ func contains(startKey, endKey, key []byte) bool {
 }
 
 func (c *RegionCache) onHealthFeedback(feedback *kvrpcpb.HealthFeedback) {
+	if c.shared != nil {
+		c.shared.onHealthFeedback(feedback)
+		return
+	}
 	store, ok := c.stores.get(feedback.GetStoreId())
 	if !ok {
 		logutil.BgLogger().Info("dropped health feedback info due to unknown store id", zap.Uint64("storeID", feedback.GetStoreId()))
@@ -3504,6 +3578,9 @@ func (c *RegionCache) onHealthFeedback(feedback *kvrpcpb.HealthFeedback) {
 // GetClientEventListener returns the listener to observe the RPC client's events and let the region cache respond to
 // them. When creating the `KVStore` using `tikv.NewKVStore` function, the listener will be setup immediately.
 func (c *RegionCache) GetClientEventListener() client.ClientEventListener {
+	if c.shared != nil {
+		return c.shared.GetClientEventListener()
+	}
 	return &regionCacheClientEventListener{c: c}
 }
 
