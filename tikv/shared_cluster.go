@@ -240,11 +240,16 @@ func (sc *SharedSafeTSCache) updateOnce(ctx context.Context) {
 						}, kvrpcpb.Context{RequestSource: util.RequestSourceFromCtx(ctx)},
 					), client.ReadTimeoutShort,
 				)
-				if rerr != nil {
+				if rerr != nil || resp == nil || resp.Resp == nil {
 					metrics.TiKVSafeTSUpdateCounter.WithLabelValues("fail", storeIDStr).Inc()
 					return
 				}
-				safeTS = resp.Resp.(*kvrpcpb.StoreSafeTSResponse).GetSafeTs()
+				safeTSResp, ok := resp.Resp.(*kvrpcpb.StoreSafeTSResponse)
+				if !ok {
+					metrics.TiKVSafeTSUpdateCounter.WithLabelValues("fail", storeIDStr).Inc()
+					return
+				}
+				safeTS = safeTSResp.GetSafeTs()
 			} else {
 				safeTS = storeMinResolvedTSs[storeID]
 			}

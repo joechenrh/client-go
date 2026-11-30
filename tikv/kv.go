@@ -205,6 +205,7 @@ type KVStore struct {
 	sharedPDHTTPClient       bool
 	sharedSafeTS             *SharedSafeTSCache
 	lazyTxnSafePoint         bool
+	lastLazyRefreshFailNano  atomic.Int64
 	txnSafePointRefreshGroup singleflight.Group
 }
 
@@ -267,21 +268,26 @@ func (s *KVStore) CheckVisibility(startTS uint64) error {
 	diff := time.Since(lastCacheTime)
 
 	if s.lazyTxnSafePoint && diff > pollTxnSafePointInterval {
-		_, _, _ = s.txnSafePointRefreshGroup.Do("refresh", func() (any, error) {
-			ctx, cancel := context.WithTimeout(s.ctx, 5*time.Second)
-			defer cancel()
-			txnSafePoint, err := s.loadTxnSafePoint(ctx)
-			if err != nil {
-				return nil, err
-			}
-			s.UpdateTxnSafePointCache(txnSafePoint, time.Now())
-			return nil, nil
-		})
-		s.gcStateCacheMu.RLock()
-		lastCacheTime = s.gcStateCacheMu.lastCacheTime
-		cachedTxnSafePoint = s.gcStateCacheMu.cachedTxnSafePoint
-		s.gcStateCacheMu.RUnlock()
-		diff = time.Since(lastCacheTime)
+		lastFail := s.lastLazyRefreshFailNano.Load()
+		if lastFail == 0 || time.Since(time.Unix(0, lastFail)) >= pollTxnSafePointQuickRepeatInterval {
+			_, _, _ = s.txnSafePointRefreshGroup.Do("refresh", func() (any, error) {
+				ctx, cancel := context.WithTimeout(s.ctx, 5*time.Second)
+				defer cancel()
+				txnSafePoint, err := s.loadTxnSafePoint(ctx)
+				if err != nil {
+					s.lastLazyRefreshFailNano.Store(time.Now().UnixNano())
+					return nil, err
+				}
+				s.lastLazyRefreshFailNano.Store(0)
+				s.UpdateTxnSafePointCache(txnSafePoint, time.Now())
+				return nil, nil
+			})
+			s.gcStateCacheMu.RLock()
+			lastCacheTime = s.gcStateCacheMu.lastCacheTime
+			cachedTxnSafePoint = s.gcStateCacheMu.cachedTxnSafePoint
+			s.gcStateCacheMu.RUnlock()
+			diff = time.Since(lastCacheTime)
+		}
 	}
 
 	if diff > (GcStateCacheInterval - gcCPUTimeInaccuracyBound) {

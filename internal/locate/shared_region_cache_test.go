@@ -274,3 +274,79 @@ func TestSharedRegionCacheAPIv2CrossKeyspaceSharing(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, r2MidID, locAfterClose.Region.GetID())
 }
+
+func TestSharedRegionCacheWorkStoreAndOutOfBoundSafety(t *testing.T) {
+	mvccStore := mocktikv.MustNewMVCCStore()
+	defer func() { _ = mvccStore.Close() }()
+	cluster := mocktikv.NewCluster(mvccStore)
+	storeIDs, _, regionID, _ := mocktikv.BootstrapWithMultiStores(cluster, 2)
+	rawPD := mocktikv.NewPDClient(cluster)
+	defer rawPD.Close()
+
+	shared := NewSharedRegionCache(rawPD)
+	defer shared.Close()
+
+	ks1PD, codec1 := newAPIv2CodecPDClient(t, nonClosingTestPD{rawPD}, 301, "ks_301")
+	ks2PD, codec2 := newAPIv2CodecPDClient(t, nonClosingTestPD{rawPD}, 302, "ks_302")
+	view1 := shared.NewKeyspaceView(ks1PD)
+	view2 := shared.NewKeyspaceView(ks2PD)
+
+	// Split at ks1 mid, ks2 start, and ks2 mid so ks1 and ks2 own disjoint regions.
+	ks1Mid := codec1.EncodeRegionKey([]byte("m"))
+	ks2Start, _ := codec2.EncodeRegionRange(nil, nil)
+	ks2Mid := codec2.EncodeRegionKey([]byte("k"))
+
+	r1MidID, r1MidPeers := cluster.AllocID(), cluster.AllocIDs(2)
+	cluster.SplitRaw(regionID, r1MidID, ks1Mid, r1MidPeers, r1MidPeers[0])
+	r2StartID, r2StartPeers := cluster.AllocID(), cluster.AllocIDs(2)
+	cluster.SplitRaw(r1MidID, r2StartID, ks2Start, r2StartPeers, r2StartPeers[0])
+	r2MidID, r2MidPeers := cluster.AllocID(), cluster.AllocIDs(2)
+	cluster.SplitRaw(r2StartID, r2MidID, ks2Mid, r2MidPeers, r2MidPeers[0])
+
+	bo := retry.NewBackofferWithVars(context.Background(), 5000, nil)
+	ks1Locs, err := view1.LocateKeyRange(bo, nil, nil)
+	require.NoError(t, err)
+	require.Len(t, ks1Locs, 2)
+	ks2Locs, err := view2.LocateKeyRange(bo, nil, nil)
+	require.NoError(t, err)
+	require.Len(t, ks2Locs, 2)
+
+	// WorkStore helpers on view1 must only see view1's decoded regions (not ks2's).
+	require.Equal(t, 2, view1.CountWorkStoreMatches(storeIDs[0]))
+	matches1 := view1.CollectWorkStoreMatches(storeIDs[0])
+	require.Len(t, matches1, 2)
+	for _, m := range matches1 {
+		require.Contains(t, []uint64{ks1Locs[0].Region.GetID(), ks1Locs[1].Region.GetID()}, m.Region.GetID())
+	}
+	_, complete, resolved := view1.WorkStoreRangeStatus(nil, nil, storeIDs[0])
+	require.True(t, complete)
+	require.False(t, resolved)
+
+	// Out-of-bound regionID from ks2 passed to view1.GetTiKVRPCContext must return nil
+	// instead of leaking raw physical keys from another keyspace.
+	rpcCtx, err := view1.GetTiKVRPCContext(bo, ks2Locs[1].Region, kv.ReplicaReadLeader, 0)
+	require.NoError(t, err)
+	require.Nil(t, rpcCtx)
+
+	// Concurrent LoadRegionsInKeyRange + InvalidateCachedRegion stress test under -race.
+	var wg sync.WaitGroup
+	for i := 0; i < 6; i++ {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 20; j++ {
+				regs, e := view1.LoadRegionsInKeyRange(bo, nil, nil)
+				require.NoError(t, e)
+				require.Len(t, regs, 2)
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 20; j++ {
+				view1.InvalidateCachedRegion(ks1Locs[0].Region)
+				_, _ = view1.LocateKey(bo, []byte("a"))
+			}
+		}()
+	}
+	wg.Wait()
+}

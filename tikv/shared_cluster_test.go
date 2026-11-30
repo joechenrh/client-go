@@ -43,6 +43,7 @@ type mockKeyspacePD struct {
 	ksByName     map[string]*keyspacepb.KeyspaceMeta
 	gcStateCalls *atomic.Int32
 	txnSafePoint *atomic.Uint64
+	gcStateErr   *atomic.Pointer[error]
 }
 
 func (m *mockKeyspacePD) Close() {}
@@ -53,6 +54,7 @@ func (m *mockKeyspacePD) WithCallerComponent(c caller.Component) pd.Client {
 		ksByName:     m.ksByName,
 		gcStateCalls: m.gcStateCalls,
 		txnSafePoint: m.txnSafePoint,
+		gcStateErr:   m.gcStateErr,
 	}
 }
 
@@ -67,6 +69,7 @@ func (m *mockKeyspacePD) GetGCStatesClient(_ uint32) gc.GCStatesClient {
 	return &mockGCStatesClient{
 		calls:        m.gcStateCalls,
 		txnSafePoint: m.txnSafePoint,
+		gcStateErr:   m.gcStateErr,
 	}
 }
 
@@ -74,10 +77,16 @@ type mockGCStatesClient struct {
 	gc.GCStatesClient
 	calls        *atomic.Int32
 	txnSafePoint *atomic.Uint64
+	gcStateErr   *atomic.Pointer[error]
 }
 
 func (c *mockGCStatesClient) GetGCState(_ context.Context, _ ...gc.GCStatesAPIOption) (gc.GCState, error) {
 	c.calls.Add(1)
+	if c.gcStateErr != nil {
+		if ep := c.gcStateErr.Load(); ep != nil && *ep != nil {
+			return gc.GCState{}, *ep
+		}
+	}
 	return gc.GCState{
 		TxnSafePoint: c.txnSafePoint.Load(),
 	}, nil
@@ -222,4 +231,89 @@ func TestSharedClusterZeroGoroutinesPerKeyspace(t *testing.T) {
 	for i := numKeyspaces / 2; i < numKeyspaces; i++ {
 		require.NoError(t, stores[i].Close())
 	}
+}
+
+func TestSharedClusterLazyTxnSafePointDegradation(t *testing.T) {
+	rpcCli, cluster, rawPD, err := testutils.NewMockTiKV("", nil)
+	require.NoError(t, err)
+	defer rawPD.Close()
+	defer func() { _ = rpcCli.Close() }()
+	mocktikv.BootstrapWithSingleStore(cluster)
+
+	sharedOracle, err := oracles.NewPdOracle(rawPD, &oracles.PDOracleOptions{
+		UpdateInterval: defaultOracleUpdateInterval,
+	})
+	require.NoError(t, err)
+	defer sharedOracle.Close()
+
+	sharedRC := NewSharedRegionCache(rawPD, rpcCli)
+	defer sharedRC.Close()
+	sharedSafeTS := NewSharedSafeTSCache(rawPD, nil, rpcCli, sharedRC)
+	defer sharedSafeTS.Close()
+
+	var gcCalls atomic.Int32
+	var txnSP atomic.Uint64
+	var gcErr atomic.Pointer[error]
+	txnSP.Store(2000)
+
+	ksByName := map[string]*keyspacepb.KeyspaceMeta{
+		"ks_lazy": {
+			Keyspace: &keyspacepb.KeyspaceMeta_Id{Id: 501},
+			Name:     "ks_lazy",
+			State:    keyspacepb.KeyspaceState_ENABLED,
+		},
+	}
+	ksPD := &mockKeyspacePD{
+		Client:       rawPD,
+		ksByName:     ksByName,
+		gcStateCalls: &gcCalls,
+		txnSafePoint: &txnSP,
+		gcStateErr:   &gcErr,
+	}
+	codecPD, err := NewCodecPDClientWithKeyspace(ModeTxn, ksPD, "ks_lazy")
+	require.NoError(t, err)
+
+	s, err := NewKVStore(
+		"test-lazy-sp",
+		codecPD,
+		NewMockSafePointKV(),
+		nonClosingClient{Client: rpcCli},
+		WithSharedRegionCache(sharedRC),
+		WithSharedOracle(sharedOracle),
+		WithSharedSafeTS(sharedSafeTS),
+		WithLazyTxnSafePoint(),
+	)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, s.Close()) }()
+	require.Equal(t, int32(1), gcCalls.Load())
+
+	// 1. Fresh cache triggers zero extra PD calls.
+	require.NoError(t, s.CheckVisibility(3000))
+	require.Equal(t, int32(1), gcCalls.Load())
+
+	// 2. Transient PD outage while cache is 15s old (< GcStateCacheInterval - bound):
+	// must degrade gracefully using cached safePoint and rate-limit retries.
+	pdErr := fmt.Errorf("pd temporarily unavailable")
+	gcErr.Store(&pdErr)
+	s.UpdateTxnSafePointCache(2000, time.Now().Add(-(pollTxnSafePointInterval + 5*time.Second)))
+	for i := 0; i < 10; i++ {
+		require.NoError(t, s.CheckVisibility(3000))
+	}
+	require.Equal(t, int32(2), gcCalls.Load(), "failed lazy refresh must respect quick-repeat cooldown")
+
+	// 3. Sustained PD outage beyond GcStateCacheInterval must return ErrPDServerTimeout.
+	s.UpdateTxnSafePointCache(2000, time.Now().Add(-(GcStateCacheInterval + time.Second)))
+	err = s.CheckVisibility(3000)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "start timestamp may fall behind safe point")
+
+	// 4. After PD recovers and cooldown passes, CheckVisibility refreshes and enforces new safePoint.
+	gcErr.Store(nil)
+	txnSP.Store(4000)
+	s.lastLazyRefreshFailNano.Store(0)
+	require.NoError(t, s.CheckVisibility(5000))
+	err = s.CheckVisibility(3000)
+	var aborted *tikverr.ErrTxnAbortedByGC
+	require.ErrorAs(t, err, &aborted)
+	require.Equal(t, uint64(4000), aborted.TxnSafePoint)
 }

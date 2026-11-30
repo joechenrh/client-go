@@ -15,6 +15,8 @@
 package locate
 
 import (
+	"sync/atomic"
+
 	"github.com/pingcap/kvproto/pkg/kvrpcpb"
 	"github.com/pingcap/kvproto/pkg/metapb"
 	"github.com/pkg/errors"
@@ -121,18 +123,18 @@ func (c *RegionCache) decodeLocationForShared(loc *KeyLocation) (*KeyLocation, e
 	}, nil
 }
 
-func (c *RegionCache) decodeMetaForShared(meta *metapb.Region) *metapb.Region {
+func (c *RegionCache) decodeMetaForShared(meta *metapb.Region) (*metapb.Region, bool) {
 	if meta == nil || c.codec == nil {
-		return meta
+		return meta, true
 	}
 	decodedStart, decodedEnd, err := c.codec.DecodeRegionRange(meta.StartKey, meta.EndKey)
 	if err != nil {
-		return meta
+		return nil, false
 	}
 	cp := *meta
 	cp.StartKey = decodedStart
 	cp.EndKey = decodedEnd
-	return &cp
+	return &cp, true
 }
 
 func (c *RegionCache) decodeRegionForShared(r *Region) (*Region, error) {
@@ -160,9 +162,9 @@ func (c *RegionCache) decodeRegionForShared(r *Region) (*Region, error) {
 	}
 	decoded := &Region{
 		meta:          &metaCopy,
-		ttl:           r.ttl,
-		syncFlags:     r.syncFlags,
-		invalidReason: r.invalidReason,
+		ttl:           atomic.LoadInt64(&r.ttl),
+		syncFlags:     atomic.LoadInt32(&r.syncFlags),
+		invalidReason: InvalidReason(atomic.LoadInt32((*int32)(&r.invalidReason))),
 	}
 	decoded.setStore(rs)
 	return decoded, nil
@@ -291,7 +293,11 @@ func (c *RegionCache) getTiKVRPCContextShared(bo *retry.Backoffer, id RegionVerI
 	if err != nil || ctx == nil {
 		return ctx, err
 	}
-	ctx.Meta = c.decodeMetaForShared(ctx.Meta)
+	decodedMeta, ok := c.decodeMetaForShared(ctx.Meta)
+	if !ok {
+		return nil, nil
+	}
+	ctx.Meta = decodedMeta
 	return ctx, nil
 }
 
@@ -300,7 +306,11 @@ func (c *RegionCache) getTiFlashRPCContextShared(bo *retry.Backoffer, id RegionV
 	if err != nil || ctx == nil {
 		return ctx, detail, err
 	}
-	ctx.Meta = c.decodeMetaForShared(ctx.Meta)
+	decodedMeta, ok := c.decodeMetaForShared(ctx.Meta)
+	if !ok {
+		return nil, TiFlashRPCContextUnavailableDetail{Reason: TiFlashRPCContextUnavailableCachedRegionMissing}, nil
+	}
+	ctx.Meta = decodedMeta
 	return ctx, detail, nil
 }
 
