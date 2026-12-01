@@ -715,6 +715,7 @@ func (r *replica) hasFlag(flag uint8) bool {
 type baseReplicaSelector struct {
 	regionCache *RegionCache
 	region      *Region
+	decodedMeta *metapb.Region
 	replicas    []*replica
 	// TiKV can reject the request when its estimated wait duration exceeds busyThreshold.
 	// Then, the client will receive a ServerIsBusy error and choose another replica to retry.
@@ -785,10 +786,14 @@ func (s *baseReplicaSelector) buildRPCContext(bo *retry.Backoffer, targetReplica
 		return nil, nil
 	}
 
+	meta := s.decodedMeta
+	if meta == nil {
+		meta = s.region.meta
+	}
 	rpcCtx := &RPCContext{
 		ClusterID:  s.regionCache.clusterID,
 		Region:     s.region.VerID(),
-		Meta:       s.region.meta,
+		Meta:       meta,
 		Peer:       targetReplica.peer,
 		Store:      targetReplica.store,
 		AccessMode: tiKVOnly,

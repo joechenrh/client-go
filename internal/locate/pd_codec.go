@@ -35,6 +35,7 @@
 package locate
 
 import (
+	"bytes"
 	"context"
 
 	"github.com/pingcap/kvproto/pkg/keyspacepb"
@@ -124,6 +125,19 @@ func (c *CodecPDClient) GetPrevRegion(ctx context.Context, key []byte, opts ...o
 	encodedKey := c.codec.EncodeRegionKey(key)
 	region, err := c.Client.GetPrevRegion(ctx, encodedKey, opts...)
 	return c.processRegionResult(region, err)
+}
+
+func (c *CodecPDClient) getKeyspaceEndRegion(ctx context.Context, opts ...opt.GetRegionOption) (*router.Region, bool, error) {
+	_, encEnd := c.codec.EncodeRegionRange(nil, nil)
+	if len(encEnd) == 0 {
+		return nil, false, nil
+	}
+	region, err := c.Client.GetRegion(ctx, encEnd, opts...)
+	if err == nil && region != nil && region.Meta != nil && bytes.Equal(region.Meta.StartKey, encEnd) {
+		region, err = c.Client.GetPrevRegion(ctx, encEnd, opts...)
+	}
+	res, err := c.processRegionResult(region, err)
+	return res, true, err
 }
 
 // GetRegionByID encodes the key before send requests to pd-server and decodes the

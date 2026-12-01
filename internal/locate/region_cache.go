@@ -2436,10 +2436,18 @@ func (c *RegionCache) loadRegion(bo *retry.Backoffer, key []byte, isEndKey bool,
 		start := time.Now()
 		var reg *router.Region
 		var err error
-		if searchPrev {
-			reg, err = c.pdClient.GetPrevRegion(withPDCircuitBreaker(ctx), key, opts...)
-		} else {
-			reg, err = c.pdClient.GetRegion(withPDCircuitBreaker(ctx), key, opts...)
+		var handledEnd bool
+		if isEndKey && len(key) == 0 {
+			if codecCli, ok := c.pdClient.(*CodecPDClient); ok {
+				reg, handledEnd, err = codecCli.getKeyspaceEndRegion(withPDCircuitBreaker(ctx), opts...)
+			}
+		}
+		if !handledEnd {
+			if searchPrev {
+				reg, err = c.pdClient.GetPrevRegion(withPDCircuitBreaker(ctx), key, opts...)
+			} else {
+				reg, err = c.pdClient.GetRegion(withPDCircuitBreaker(ctx), key, opts...)
+			}
 		}
 		metrics.LoadRegionCacheHistogramWhenCacheMiss.Observe(time.Since(start).Seconds())
 		if err != nil {

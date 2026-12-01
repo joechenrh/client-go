@@ -30,7 +30,7 @@ type WorkStoreMatch struct {
 // Unlike CollectWorkStoreMatches it does not copy keys or peers.
 func (c *RegionCache) CountWorkStoreMatches(storeID uint64) int {
 	if c.shared != nil {
-		if !c.isV2View() {
+		if c.codec == nil {
 			return c.shared.CountWorkStoreMatches(storeID)
 		}
 		return len(c.CollectWorkStoreMatches(storeID))
@@ -176,6 +176,11 @@ func (c *RegionCache) ClassifyWorkStore(id RegionVerID, storeID uint64) WorkStor
 	r := c.GetCachedRegionWithRLock(id)
 	if r == nil || r.meta == nil || r.isCacheTTLExpired(time.Now().Unix()) {
 		return WorkStoreGone
+	}
+	if c.shared != nil && c.codec != nil {
+		if _, _, err := c.codec.DecodeRegionRange(r.StartKey(), r.EndKey()); err != nil {
+			return WorkStoreGone
+		}
 	}
 	rs := r.getStore()
 	if rs == nil || int(rs.workTiKVIdx) >= rs.accessStoreNum(tiKVOnly) {

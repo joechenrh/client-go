@@ -78,6 +78,14 @@ func newReplicaSelector(
 	if cachedRegion == nil || !cachedRegion.isValid() {
 		return nil, nil
 	}
+	decodedMeta := cachedRegion.meta
+	if regionCache.shared != nil {
+		var ok bool
+		decodedMeta, ok = regionCache.decodeMetaForShared(cachedRegion.meta)
+		if !ok {
+			return nil, nil
+		}
+	}
 	replicas := buildTiKVReplicas(cachedRegion)
 	option := storeSelectorOp{}
 	for _, op := range opts {
@@ -91,6 +99,7 @@ func newReplicaSelector(
 		baseReplicaSelector: baseReplicaSelector{
 			regionCache:   regionCache,
 			region:        cachedRegion,
+			decodedMeta:   decodedMeta,
 			replicas:      replicas,
 			busyThreshold: time.Duration(req.BusyThresholdMs) * time.Millisecond,
 		},

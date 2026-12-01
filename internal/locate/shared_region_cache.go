@@ -84,16 +84,6 @@ func (c *RegionCache) encodeRangeForShared(startKey, endKey []byte) ([]byte, []b
 	if c.codec == nil {
 		return startKey, endKey
 	}
-	if !c.isV2View() {
-		var encStart, encEnd []byte
-		if len(startKey) > 0 {
-			encStart = c.codec.EncodeRegionKey(startKey)
-		}
-		if len(endKey) > 0 {
-			encEnd = c.codec.EncodeRegionKey(endKey)
-		}
-		return encStart, encEnd
-	}
 	return c.codec.EncodeRegionRange(startKey, endKey)
 }
 
