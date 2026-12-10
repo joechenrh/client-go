@@ -95,10 +95,8 @@ var (
 )
 
 var clientParallelCommitFlag = func() bool {
-	if v, ok := os.LookupEnv("CLIENT_GO_PARALLEL_COMMIT"); ok {
-		return v == "1" || strings.EqualFold(v, "true")
-	}
-	return client.ClientArchOptEnabled()
+	v := os.Getenv("CLIENT_GO_PARALLEL_COMMIT")
+	return v == "1" || strings.EqualFold(v, "true")
 }()
 
 type kvstore interface {

@@ -37,6 +37,7 @@ package transaction
 import (
 	"context"
 	"fmt"
+	"os"
 	"testing"
 	"time"
 
@@ -45,11 +46,23 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/tikv/client-go/v2/config/retry"
+	"github.com/tikv/client-go/v2/internal/client"
 	"github.com/tikv/client-go/v2/kv"
 	"github.com/tikv/client-go/v2/tikvrpc"
 	"github.com/tikv/pd/client/clients/router"
 	"github.com/tikv/pd/client/opt"
 )
+
+func TestOLTPClientDefaults(t *testing.T) {
+	for _, key := range []string{"CLIENT_GO_ARCH_OPT", "CLIENT_GO_FLAT_RPC", "CLIENT_GO_PARALLEL_COMMIT"} {
+		if _, set := os.LookupEnv(key); set {
+			t.Skipf("%s overrides the defaults", key)
+		}
+	}
+	require.True(t, client.ClientArchOptEnabled())
+	require.False(t, client.FlatRPCEnabled())
+	require.False(t, clientParallelCommitFlag)
+}
 
 type cleanupTestStore struct {
 	*recorderStore

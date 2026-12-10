@@ -61,10 +61,10 @@ func init() {
 		flatIOBatch = false
 	}
 	flat := os.Getenv("CLIENT_GO_FLAT_RPC") == "1"
-	arch := flat || os.Getenv("CLIENT_GO_ARCH_OPT") == "1"
+	arch, configured := os.LookupEnv("CLIENT_GO_ARCH_OPT")
 	clientFlatRPCFlag.Store(flat)
 	clientFlatRPCZeroUnmarshalFlag.Store(os.Getenv("CLIENT_GO_FLAT_RPC_ZERO_UNMARSHAL") != "0")
-	clientArchOptFlag.Store(arch)
+	clientArchOptFlag.Store(flat || !configured || arch == "1")
 	if s := os.Getenv("CLIENT_GO_FLAT_RPC_PORT_OFFSET"); s != "" {
 		if v, err := strconv.Atoi(s); err == nil && v > 0 && v < 65535 {
 			flatRPCPortOffset = v
