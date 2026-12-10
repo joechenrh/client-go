@@ -300,7 +300,7 @@ func (actionPrewrite) isInterruptible() bool {
 	return true
 }
 
-func (c *twoPhaseCommitter) prewriteMutations(bo *retry.Backoffer, mutations CommitterMutations) error {
+func (c *twoPhaseCommitter) prewriteMutations(bo *retry.Backoffer, mutations CommitterMutations, groups []groupedMutations) error {
 	if span := opentracing.SpanFromContext(bo.GetCtx()); span != nil && span.Tracer() != nil {
 		span1 := span.Tracer().StartSpan("twoPhaseCommitter.prewriteMutations", opentracing.ChildOf(span.Context()))
 		defer span1.Finish()
@@ -308,7 +308,12 @@ func (c *twoPhaseCommitter) prewriteMutations(bo *retry.Backoffer, mutations Com
 	}
 
 	// `doActionOnMutations` will unset `useOnePC` if the mutations is splitted into multiple batches.
-	return c.doActionOnMutations(bo, actionPrewrite{isInternal: c.txn.isInternal()}, mutations)
+	action := actionPrewrite{isInternal: c.txn.isInternal()}
+	if groups != nil {
+		c.checkOnePCFallBack(action, len(groups))
+		return c.doActionOnGroupMutations(bo, action, groups)
+	}
+	return c.doActionOnMutations(bo, action, mutations)
 }
 
 // prewrite1BatchReqHandler is used to handle 1 singleBatch prewrite request.

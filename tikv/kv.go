@@ -154,10 +154,11 @@ var defaultOracleUpdateInterval = 2 * time.Second
 
 // KVStore contains methods to interact with a TiKV cluster.
 type KVStore struct {
-	clusterID uint64
-	uuid      string
-	oracle    oracle.Oracle
-	clientMu  struct {
+	handoverTable transaction.LockHandoverTable
+	clusterID     uint64
+	uuid          string
+	oracle        oracle.Oracle
+	clientMu      struct {
 		sync.RWMutex
 		client Client
 	}
@@ -484,9 +485,16 @@ func (s *KVStore) runTxnSafePointUpdater() {
 // Begin a global transaction.
 func (s *KVStore) Begin(opts ...TxnOption) (txn *transaction.KVTxn, err error) {
 	options := &transaction.TxnOptions{}
+
 	// Inject the options
 	for _, opt := range opts {
 		opt(options)
+	}
+
+	if config.GetGlobalConfig().EnableLockHandover {
+		options.LockHandover = &s.handoverTable
+	} else {
+		options.LockHandover = nil
 	}
 
 	if options.TxnScope == "" {

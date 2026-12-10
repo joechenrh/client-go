@@ -53,7 +53,8 @@ type connPool struct {
 	conns         []*monitoredConn
 	// batchConn is not null when batch is enabled.
 	*batchConn
-	done chan struct{}
+	flatPool *flatRPCPool
+	done     chan struct{}
 
 	monitor *connMonitor
 
@@ -194,6 +195,16 @@ func (a *connPool) Init(addr string, security config.Security, idleNotify *uint3
 	go tikvrpc.CheckStreamTimeoutLoop(a.streamTimeout, a.done)
 	if allowBatch {
 		go a.batchSendLoop(cfg.TiKVClient)
+		if FlatRPCEnabled() && len(security.ClusterSSLCA) == 0 && a.keyspaceID == apicodec.NullspaceID {
+			a.flatPool = tryNewFlatRPCPool(
+				addr,
+				uint(len(a.conns)),
+				cfg.TiKVClient,
+				a.dialTimeout,
+				&a.tikvTransportLayerLoad,
+				eventListener,
+			)
+		}
 	}
 
 	return nil
@@ -205,6 +216,9 @@ func (a *connPool) Get() *grpc.ClientConn {
 }
 
 func (a *connPool) Close() {
+	if a.flatPool != nil {
+		a.flatPool.Close()
+	}
 	if a.batchConn != nil {
 		a.batchConn.Close()
 	}

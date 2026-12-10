@@ -47,6 +47,8 @@ import (
 	"github.com/tikv/client-go/v2/config/retry"
 	"github.com/tikv/client-go/v2/kv"
 	"github.com/tikv/client-go/v2/tikvrpc"
+	"github.com/tikv/pd/client/clients/router"
+	"github.com/tikv/pd/client/opt"
 )
 
 type cleanupTestStore struct {
@@ -279,4 +281,60 @@ func TestMutationsHasDataInRange(t *testing.T) {
 			assert.Equal(iToKey(c.firstDataKey), firstDataKey)
 		}
 	}
+}
+
+func TestParallelCommitTSOError(t *testing.T) {
+	txn := newTestTxn(t, 1)
+	require.NoError(t, txn.Set([]byte("a"), []byte("v")))
+	failure := fmt.Errorf("timestamp unavailable")
+	store := &recorderStore{mockStore: txn.store, getTimestampWithRetry: func(*retry.Backoffer, string) (uint64, error) { return 0, failure }}
+	txn.KVTxn.store = store
+	c, err := newTwoPhaseCommitter(txn.KVTxn, 0)
+	require.NoError(t, err)
+	require.NoError(t, c.initKeysAndMutations(context.Background()))
+	ts, groups, err := c.prepareParallelPrewrite(retry.NewBackoffer(context.Background(), 100))
+	require.ErrorIs(t, err, failure)
+	require.Zero(t, ts)
+	require.Nil(t, groups)
+}
+
+type parallelCommitPD struct {
+	mockPDClient
+	grouping chan struct{}
+	fetched  chan struct{}
+}
+
+func (p *parallelCommitPD) GetRegion(ctx context.Context, key []byte, opts ...opt.GetRegionOption) (*router.Region, error) {
+	close(p.grouping)
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-p.fetched:
+	}
+	return p.mockPDClient.GetRegion(ctx, key, opts...)
+}
+
+func TestParallelCommitOverlapsTimestampAndLookup(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	txn := newTestTxn(t, 1)
+	pd := &parallelCommitPD{grouping: make(chan struct{}), fetched: make(chan struct{})}
+	txn.store.cache.SetPDClient(pd)
+	txn.KVTxn.store = &recorderStore{mockStore: txn.store, getTimestampWithRetry: func(*retry.Backoffer, string) (uint64, error) {
+		select {
+		case <-ctx.Done():
+			return 0, ctx.Err()
+		case <-pd.grouping:
+		}
+		close(pd.fetched)
+		return 12, nil
+	}}
+	require.NoError(t, txn.Set([]byte("k"), []byte("v")))
+	c, err := newTwoPhaseCommitter(txn.KVTxn, 0)
+	require.NoError(t, err)
+	require.NoError(t, c.initKeysAndMutations(ctx))
+	ts, groups, err := c.prepareParallelPrewrite(retry.NewBackoffer(ctx, 1000))
+	require.NoError(t, err)
+	require.EqualValues(t, 12, ts)
+	require.Len(t, groups, 1)
 }

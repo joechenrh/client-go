@@ -325,7 +325,7 @@ func (c *twoPhaseCommitter) commitFlushedMutations(bo *retry.Backoffer) error {
 
 	primaryMutation := NewPlainMutations(1)
 	primaryMutation.Push(c.pipelinedCommitInfo.primaryOp, c.primaryKey, nil, false, false, false, false)
-	if err = c.commitMutations(bo, &primaryMutation); err != nil {
+	if err = c.commitMutations(bo, &primaryMutation, nil); err != nil {
 		return errors.Trace(err)
 	}
 	c.mu.Lock()

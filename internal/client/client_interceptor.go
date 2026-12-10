@@ -67,6 +67,9 @@ func (r interceptedClient) SendRequest(ctx context.Context, addr string, req *ti
 
 	if ctxInterceptor := interceptor.GetRPCInterceptorFromCtx(ctx); ctxInterceptor == nil {
 		resp, err = r.Client.SendRequest(ctx, addr, req, timeout)
+	} else if hook, ok := ctxInterceptor.(interceptor.RPCBeforeHook); ok && ClientArchOptEnabled() {
+		hook.BeforeRPC(addr, req)
+		resp, err = r.Client.SendRequest(ctx, addr, req, timeout)
 	} else {
 		resp, err = ctxInterceptor.Wrap(func(target string, req *tikvrpc.Request) (*tikvrpc.Response, error) {
 			return r.Client.SendRequest(ctx, target, req, timeout)
@@ -114,12 +117,16 @@ func (r interceptedClient) SendRequestAsync(ctx context.Context, addr string, re
 
 		cb.Inject(func(resp *tikvrpc.Response, err error) (*tikvrpc.Response, error) {
 			if ctxInterceptor := interceptor.GetRPCInterceptorFromCtx(ctx); ctxInterceptor != nil {
-				// TODO(zyguan): In async API, the interceptor is only triggered upon receiving the response. Maybe
-				// support AsyncRPCInterceptor later.
-				getResp := func(target string, req *tikvrpc.Request) (*tikvrpc.Response, error) {
-					return resp, err
+				if hook, ok := ctxInterceptor.(interceptor.RPCBeforeHook); ok && ClientArchOptEnabled() {
+					hook.BeforeRPC(addr, req)
+				} else {
+					// TODO(zyguan): In async API, the interceptor is only triggered upon receiving the response. Maybe
+					// support AsyncRPCInterceptor later.
+					getResp := func(target string, req *tikvrpc.Request) (*tikvrpc.Response, error) {
+						return resp, err
+					}
+					resp, err = ctxInterceptor.Wrap(getResp)(addr, req)
 				}
-				resp, err = ctxInterceptor.Wrap(getResp)(addr, req)
 			}
 			if resp != nil {
 				respInfo := resourcecontrol.MakeResponseInfo(resp)

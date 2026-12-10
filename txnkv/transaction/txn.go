@@ -41,6 +41,7 @@ import (
 	"fmt"
 	"math"
 	"math/rand"
+	"runtime"
 	"runtime/trace"
 	"slices"
 	"sort"
@@ -58,6 +59,7 @@ import (
 	"github.com/tikv/client-go/v2/config"
 	"github.com/tikv/client-go/v2/config/retry"
 	tikverr "github.com/tikv/client-go/v2/error"
+	"github.com/tikv/client-go/v2/internal/client"
 	"github.com/tikv/client-go/v2/internal/logutil"
 	"github.com/tikv/client-go/v2/internal/unionstore"
 	tikv "github.com/tikv/client-go/v2/kv"
@@ -124,6 +126,7 @@ type PipelinedTxnOptions struct {
 // TxnOptions indicates the option when beginning a transaction.
 // TxnOptions are set by the TxnOption values passed to Begin
 type TxnOptions struct {
+	LockHandover *LockHandoverTable
 	TxnScope     string
 	StartTS      *uint64
 	PipelinedTxn PipelinedTxnOptions
@@ -153,17 +156,20 @@ func (p PrewriteEncounterLockPolicy) String() string {
 
 // KVTxn contains methods to interact with a TiKV transaction.
 type KVTxn struct {
-	snapshot  *txnsnapshot.KVSnapshot
-	us        *unionstore.KVUnionStore
-	store     kvstore // for connection to region.
-	startTS   uint64
-	startTime time.Time // Monotonic timestamp for recording txn time consuming.
-	commitTS  uint64
-	mu        sync.Mutex // For thread-safe LockKeys function.
-	setCnt    int64
-	vars      *tikv.Variables
-	committer *twoPhaseCommitter
-	lockedCnt int
+	handoverTable   *LockHandoverTable
+	localLocks      *handoverOwner
+	handoverCleanup runtime.Cleanup
+	snapshot        *txnsnapshot.KVSnapshot
+	us              *unionstore.KVUnionStore
+	store           kvstore // for connection to region.
+	startTS         uint64
+	startTime       time.Time // Monotonic timestamp for recording txn time consuming.
+	commitTS        uint64
+	mu              sync.Mutex // For thread-safe LockKeys function.
+	setCnt          int64
+	vars            *tikv.Variables
+	committer       *twoPhaseCommitter
+	lockedCnt       int
 
 	valid bool
 
@@ -237,6 +243,12 @@ type KVTxn struct {
 	// sharedLockAbortErr stores the first shared-lock-specific abort error. It blocks
 	// subsequent lock and commit operations while still allowing rollback.
 	sharedLockAbortErr error
+
+	// lockKeysScratch reuses the filtered key slice across LockKeys calls under mu.
+	lockKeysScratch       [][]byte
+	cachedReqSrcKey       util.RequestSource
+	cachedReqSrcBox       any
+	aggressiveLockingPool aggressiveLockingContext
 }
 
 // NewTiKVTxn creates a new KVTxn.
@@ -258,6 +270,7 @@ func NewTiKVTxn(store kvstore, snapshot *txnsnapshot.KVSnapshot, startTS uint64,
 		commitWaitUntilTSOTimeout: time.Second,
 	}
 	if !options.PipelinedTxn.Enable {
+		newTiKVTxn.handoverTable = options.LockHandover
 		newTiKVTxn.us = unionstore.NewUnionStore(unionstore.NewMemDB(), snapshot)
 		return newTiKVTxn, nil
 	}
@@ -448,6 +461,12 @@ func (txn *KVTxn) AddRPCInterceptor(it interceptor.RPCInterceptor) {
 	if txn.interceptor == nil {
 		txn.SetRPCInterceptor(it)
 		return
+	}
+	if it != nil && client.ClientArchOptEnabled() {
+		if _, isChain := txn.interceptor.(*interceptor.RPCInterceptorChain); !isChain && txn.interceptor.Name() == it.Name() {
+			txn.SetRPCInterceptor(it)
+			return
+		}
 	}
 	txn.interceptor = interceptor.ChainRPCInterceptors(txn.interceptor, it)
 	txn.GetSnapshot().AddRPCInterceptor(it)
@@ -968,6 +987,10 @@ func (txn *KVTxn) Commit(ctx context.Context) error {
 }
 
 func (txn *KVTxn) close() {
+	if txn.localLocks != nil {
+		txn.handoverCleanup.Stop()
+		txn.takeAllLocalLocks().release()
+	}
 	txn.valid = false
 	txn.ClearDiskFullOpt()
 }
@@ -1170,6 +1193,26 @@ func (txn *KVTxn) StartAggressiveLocking() {
 	if txn.IsInAggressiveLockingMode() {
 		panic("Trying to start aggressive locking while it's already started")
 	}
+	if client.ClientArchOptEnabled() {
+		alc := &txn.aggressiveLockingPool
+		if alc.currentLockedKeys == nil {
+			alc.currentLockedKeys = make(map[string]tempLockBufferEntry, 4)
+		} else {
+			clear(alc.currentLockedKeys)
+		}
+		if alc.lastRetryUnnecessaryLocks != nil {
+			clear(alc.lastRetryUnnecessaryLocks)
+		}
+		alc.lastPrimaryKey = nil
+		alc.lastAssignedPrimaryKey = false
+		alc.lastAttemptStartTime = time.Time{}
+		alc.maxLockedWithConflictTS = 0
+		alc.assignedPrimaryKey = false
+		alc.primaryKey = nil
+		alc.startTime = time.Now()
+		txn.aggressiveLockingContext = alc
+		return
+	}
 	txn.aggressiveLockingContext = &aggressiveLockingContext{
 		lastRetryUnnecessaryLocks: nil,
 		currentLockedKeys:         make(map[string]tempLockBufferEntry),
@@ -1203,8 +1246,14 @@ func (txn *KVTxn) RetryAggressiveLocking(ctx context.Context) {
 	txn.aggressiveLockingContext.lastAttemptStartTime = txn.aggressiveLockingContext.startTime
 	txn.aggressiveLockingContext.startTime = time.Now()
 
+	prevUnnecessary := txn.aggressiveLockingContext.lastRetryUnnecessaryLocks
 	txn.aggressiveLockingContext.lastRetryUnnecessaryLocks = txn.aggressiveLockingContext.currentLockedKeys
-	txn.aggressiveLockingContext.currentLockedKeys = make(map[string]tempLockBufferEntry)
+	if client.ClientArchOptEnabled() && prevUnnecessary != nil {
+		clear(prevUnnecessary)
+		txn.aggressiveLockingContext.currentLockedKeys = prevUnnecessary
+	} else {
+		txn.aggressiveLockingContext.currentLockedKeys = make(map[string]tempLockBufferEntry)
+	}
 }
 
 // CancelAggressiveLocking cancels the current aggressive locking state. All pessimistic locks that were acquired
@@ -1464,6 +1513,9 @@ func (txn *KVTxn) lockPessimisticKeyGroup(
 	keys [][]byte,
 	isUpgrade bool,
 ) (int, error) {
+	if err := txn.acquireLocalLocks(ctx, lockCtx, keys); err != nil {
+		return 0, err
+	}
 	bo := retry.NewBackofferWithVars(ctx, pessimisticLockMaxBackoff, txn.vars)
 	txn.committer.isFirstLock = txn.lockedCnt == 0 && len(keys) == 1
 	err := txn.committer.pessimisticLockMutations(bo, lockCtx, kvrpcpb.PessimisticLockWakeUpMode_WakeUpModeNormal, &PlainMutations{keys: keys})
@@ -1488,6 +1540,7 @@ func (txn *KVTxn) lockPessimisticKeyGroup(
 		}
 
 		if isUpgrade {
+			txn.takeLocalLocks(keys).release()
 			txn.recordSharedLockAbort(err)
 			return 0, err
 		}
@@ -1520,6 +1573,8 @@ func (txn *KVTxn) lockPessimisticKeyGroup(
 					}
 				}
 			}
+		} else {
+			txn.takeLocalLocks(keys).release()
 		}
 		return 0, err
 	}
@@ -1538,6 +1593,7 @@ func (txn *KVTxn) lockPessimisticKeyGroup(
 		}
 
 		if lockCtx.LockOnlyIfExists && !valExists {
+			txn.takeLocalLocks([][]byte{key}).release()
 			skippedLockKeys++
 			continue
 		}
@@ -1629,13 +1685,35 @@ func (txn *KVTxn) lockKeys(ctx context.Context, lockCtx *tikv.LockCtx, fn func()
 		ctx = interceptor.WithRPCInterceptor(ctx, txn.interceptor)
 	}
 
-	ctx = context.WithValue(ctx, util.RequestSourceKey, *txn.RequestSource)
-	// Exclude keys that are already locked.
-	var err error
-	keys := make([][]byte, 0, len(keysInput))
+	archOpt := client.ClientArchOptEnabled()
 	startTime := time.Now()
 	txn.mu.Lock()
 	defer txn.mu.Unlock()
+
+	if archOpt {
+		curSrc := *txn.RequestSource
+		if txn.cachedReqSrcBox == nil || txn.cachedReqSrcKey != curSrc {
+			txn.cachedReqSrcKey = curSrc
+			txn.cachedReqSrcBox = curSrc
+		}
+		if existingSrc := ctx.Value(util.RequestSourceKey); existingSrc != txn.cachedReqSrcBox {
+			ctx = context.WithValue(ctx, util.RequestSourceKey, txn.cachedReqSrcBox)
+		}
+	} else {
+		ctx = context.WithValue(ctx, util.RequestSourceKey, *txn.RequestSource)
+	}
+
+	// Exclude keys that are already locked.
+	var err error
+	var keys [][]byte
+	if archOpt {
+		if cap(txn.lockKeysScratch) < len(keysInput) {
+			txn.lockKeysScratch = make([][]byte, 0, max(len(keysInput), 16))
+		}
+		keys = txn.lockKeysScratch[:0]
+	} else {
+		keys = make([][]byte, 0, len(keysInput))
+	}
 
 	if err := txn.getTxnStateErr(); err != nil {
 		return err
@@ -1696,7 +1774,10 @@ func (txn *KVTxn) lockKeys(ctx context.Context, lockCtx *tikv.LockCtx, fn func()
 	memBuf := txn.us.GetMemBuffer()
 	// Avoid data race with concurrent updates to the memBuf
 	memBuf.RLock()
-	upgradeKeys := make([][]byte, 0, len(keysInput))
+	var upgradeKeys [][]byte
+	if !archOpt {
+		upgradeKeys = make([][]byte, 0, len(keysInput))
+	}
 	for _, key := range keysInput {
 		// The value of lockedMap is only used by pessimistic transactions.
 		var valueExist, locked, lockedInShareMode, checkKeyExists bool
@@ -1856,6 +1937,12 @@ func (txn *KVTxn) lockKeys(ctx context.Context, lockCtx *tikv.LockCtx, fn func()
 		if txn.IsInAggressiveLockingMode() && len(keys) == 1 {
 			lockWakeUpMode = kvrpcpb.PessimisticLockWakeUpMode_WakeUpModeForceLock
 		}
+		if err := txn.acquireLocalLocks(ctx, lockCtx, keys); err != nil {
+			if assignedPrimaryKey {
+				txn.resetPrimary(false)
+			}
+			return err
+		}
 		bo := retry.NewBackofferWithVars(ctx, pessimisticLockMaxBackoff, txn.vars)
 		// If the number of keys greater than 1, it can be on different region,
 		// concurrently execute on multiple regions may lead to deadlock.
@@ -1906,7 +1993,11 @@ func (txn *KVTxn) lockKeys(ctx context.Context, lockCtx *tikv.LockCtx, fn func()
 				if lockCtx.MaxLockedWithConflictTS > rollbackForUpdateTS {
 					rollbackForUpdateTS = lockCtx.MaxLockedWithConflictTS
 				}
-				wg := txn.asyncPessimisticRollback(ctx, allKeys, rollbackForUpdateTS)
+				rollbackKeys := allKeys
+				if archOpt {
+					rollbackKeys = slices.Clone(allKeys)
+				}
+				wg := txn.asyncPessimisticRollback(ctx, rollbackKeys, rollbackForUpdateTS)
 				txn.lockedCnt -= len(allKeys) - len(keys)
 				if txn.IsInAggressiveLockingMode() {
 					for _, k := range allKeys {
@@ -1926,6 +2017,8 @@ func (txn *KVTxn) lockKeys(ctx context.Context, lockCtx *tikv.LockCtx, fn func()
 						}
 					}
 				}
+			} else {
+				txn.takeLocalLocks(keys).release()
 			}
 			if assignedPrimaryKey {
 				// unset the primary key and stop heartbeat if we assigned primary key when failed to lock it.
@@ -1963,6 +2056,7 @@ func (txn *KVTxn) lockKeys(ctx context.Context, lockCtx *tikv.LockCtx, fn func()
 
 		// note that lock_only_if_exists guarantees the response tells us whether the value exists
 		if lockCtx.LockOnlyIfExists && !valExists {
+			txn.takeLocalLocks([][]byte{key}).release()
 			skippedLockKeys++
 			continue
 		}
@@ -2152,18 +2246,20 @@ func (txn *KVTxn) asyncPessimisticRollback(ctx context.Context, keys [][]byte, s
 	if specifiedForUpdateTS > committer.forUpdateTS {
 		committer.forUpdateTS = specifiedForUpdateTS
 	}
+	held := txn.takeLocalLocks(keys)
 	wg := new(sync.WaitGroup)
 	wg.Add(1)
 	txn.store.WaitGroup().Add(1)
 	go func() {
 		defer txn.store.WaitGroup().Done()
+		defer wg.Done()
+		defer held.release()
 		if val, err := util.EvalFailpoint("beforeAsyncPessimisticRollback"); err == nil {
 			if s, ok := val.(string); ok {
 				switch s {
 				case "skip":
 					logutil.Logger(ctx).Info("[failpoint] injected skip async pessimistic rollback",
 						zap.Uint64("txnStartTS", txn.startTS))
-					wg.Done()
 					return
 				case "delay":
 					duration := time.Duration(rand.Int63n(int64(time.Second) * 2))
@@ -2178,7 +2274,6 @@ func (txn *KVTxn) asyncPessimisticRollback(ctx context.Context, keys [][]byte, s
 		if err != nil {
 			logutil.Logger(ctx).Warn("[kv] pessimisticRollback failed.", zap.Error(err))
 		}
-		wg.Done()
 	}()
 	return wg
 }

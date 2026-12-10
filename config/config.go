@@ -37,6 +37,7 @@ package config
 import (
 	"fmt"
 	"net/url"
+	"os"
 	"strings"
 	"sync/atomic"
 
@@ -76,6 +77,7 @@ type Config struct {
 	Path                  string
 	EnableForwarding      bool
 	TxnScope              string
+	EnableLockHandover    bool
 	EnableAsyncCommit     bool
 	Enable1PC             bool
 	// RegionsRefreshInterval indicates the interval of loading regions info, the unit is second, if RegionsRefreshInterval == 0, it will be disabled.
@@ -104,6 +106,7 @@ func DefaultConfig() Config {
 		Path:                  "",
 		EnableForwarding:      false,
 		TxnScope:              "",
+		EnableLockHandover:    os.Getenv("CLIENT_GO_LOCK_HANDOVER") == "1",
 		EnableAsyncCommit:     false,
 		Enable1PC:             false,
 		EnableAsyncBatchGet:   false,

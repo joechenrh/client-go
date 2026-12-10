@@ -1169,6 +1169,12 @@ func (s *KVSnapshot) AddRPCInterceptor(it interceptor.RPCInterceptor) {
 		s.mu.interceptor = it
 		return
 	}
+	if it != nil && client.ClientArchOptEnabled() {
+		if _, isChain := s.mu.interceptor.(*interceptor.RPCInterceptorChain); !isChain && s.mu.interceptor.Name() == it.Name() {
+			s.mu.interceptor = it
+			return
+		}
+	}
 	s.mu.interceptor = interceptor.ChainRPCInterceptors(s.mu.interceptor, it)
 }
 

@@ -49,7 +49,10 @@ func (c *RPCClient) SendRequestAsync(ctx context.Context, addr string, req *tikv
 		return
 	}
 
-	regionRPC := trace.StartRegion(ctx, req.Type.String())
+	var regionRPC *trace.Region
+	if trace.IsEnabled() {
+		regionRPC = trace.StartRegion(ctx, req.Type.String())
+	}
 	spanRPC := opentracing.SpanFromContext(ctx)
 	if spanRPC != nil && spanRPC.Tracer() != nil {
 		spanRPC = spanRPC.Tracer().StartSpan(fmt.Sprintf("rpcClient.SendRequestAsync, region ID: %d, type: %s", req.RegionId, req.Type), opentracing.ChildOf(spanRPC.Context()))
@@ -60,29 +63,74 @@ func (c *RPCClient) SendRequestAsync(ctx context.Context, addr string, req *tikv
 	if useCodec {
 		req, err = c.option.codec.EncodeRequest(req)
 		if err != nil {
+		if regionRPC != nil {
+			regionRPC.End()
+		}
 			cb.Invoke(nil, err)
 			return
 		}
 	}
 	tikvrpc.AttachContext(req, req.Context)
 
-	// ToBatchCommandsRequest should be called after all modifications to req are done.
-	batchReq := req.ToBatchCommandsRequest()
-	if batchReq == nil {
-		cb.Invoke(nil, errors.New("unsupported request type: "+req.Type.String()))
-		return
-	}
-
-	// TODO(zyguan): If the client created `WithGRPCDialOptions(grpc.WithBlock())`, `getConnPool` might be blocked for
-	// a while when the corresponding conn array is uninitialized. However, since tidb won't set this option, we just
-	// keep `getConnPool` synchronous for now.
 	connPool, err := c.getConnPool(addr, true)
 	if err != nil {
+		if regionRPC != nil {
+			if regionRPC != nil {
+			regionRPC.End()
+		}
+		}
 		cb.Invoke(nil, err)
 		return
 	}
 
+	if connPool.flatPool != nil && req.ForwardedHost == "" {
+		arriveAt := time.Now()
+		storeMetrics := connPool.getStoreMetrics(req.Context.GetPeer().GetStoreId())
+		handled := connPool.flatPool.sendAsync(ctx, req, func(resp *tikvrpc.Response, err error) {
+			elapsed := time.Since(arriveAt)
+			storeMetrics.updateRPCMetrics(req, resp, elapsed)
+			if resp != nil && !resourcecontrol.MakeRequestInfo(req).Bypass() {
+				collectRUV2FromExecDetails(ctx, resp.GetExecDetailsV2())
+			}
+			if spanRPC != nil {
+				if util.TraceExecDetailsEnabled(ctx) {
+					if si := buildSpanInfoFromResp(resp); si != nil {
+						si.addTo(spanRPC, arriveAt)
+					}
+				}
+				spanRPC.Finish()
+			}
+		if regionRPC != nil {
+			regionRPC.End()
+		}
+			if useCodec && err == nil {
+				resp, err = c.option.codec.DecodeResponse(req, resp)
+			}
+			cb.Schedule(resp, WrapErrConn(err, connPool))
+		})
+		if handled {
+			return
+		}
+	}
+
+	// ToBatchCommandsRequest should be called after all modifications to req are done.
+	batchReq := req.ToBatchCommandsRequest()
+	if batchReq == nil {
+		if regionRPC != nil {
+			if regionRPC != nil {
+			regionRPC.End()
+		}
+		}
+		cb.Invoke(nil, errors.New("unsupported request type: "+req.Type.String()))
+		return
+	}
+
 	if err := encodeRequestCmd(batchReq); err != nil {
+		if regionRPC != nil {
+			if regionRPC != nil {
+			regionRPC.End()
+		}
+		}
 		cb.Invoke(nil, err)
 		return
 	}
@@ -129,7 +177,9 @@ func (c *RPCClient) SendRequestAsync(ctx context.Context, addr string, req *tikv
 			}
 			spanRPC.Finish()
 		}
-		regionRPC.End()
+		if regionRPC != nil {
+			regionRPC.End()
+		}
 
 		// codec
 		if useCodec && err == nil {

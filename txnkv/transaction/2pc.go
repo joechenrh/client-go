@@ -40,6 +40,7 @@ import (
 	errors2 "errors"
 	"math"
 	"math/rand"
+	"os"
 	"sort"
 	"strconv"
 	"strings"
@@ -93,6 +94,13 @@ var (
 	CommitMaxBackoff = uint64(40000)
 )
 
+var clientParallelCommitFlag = func() bool {
+	if v, ok := os.LookupEnv("CLIENT_GO_PARALLEL_COMMIT"); ok {
+		return v == "1" || strings.EqualFold(v, "true")
+	}
+	return client.ClientArchOptEnabled()
+}()
+
 type kvstore interface {
 	// GetRegionCache gets the RegionCache.
 	GetRegionCache() *locate.RegionCache
@@ -143,8 +151,9 @@ type twoPhaseCommitter struct {
 	hasSharedLocks      bool
 	resourceGroupName   string
 
-	primaryKey  []byte
-	forUpdateTS uint64
+	primaryKey          []byte
+	prewriteSecondaries [][]byte
+	forUpdateTS         uint64
 
 	maxLockedWithConflictTS uint64
 
@@ -826,6 +835,9 @@ func (c *twoPhaseCommitter) primary() []byte {
 
 // asyncSecondaries returns all keys that must be checked in the recovery phase of an async commit.
 func (c *twoPhaseCommitter) asyncSecondaries() [][]byte {
+	if c.prewriteSecondaries != nil {
+		return c.prewriteSecondaries
+	}
 	secondaries := make([][]byte, 0, c.mutations.Len())
 	for i := 0; i < c.mutations.Len(); i++ {
 		k := c.mutations.GetKey(i)
@@ -1096,7 +1108,9 @@ func (c *twoPhaseCommitter) doActionOnGroupMutations(bo *retry.Backoffer, action
 				zap.Uint64("sessionID", c.sessionID))
 			return nil
 		}
+		held := c.txn.takeAllLocalLocks()
 		err = c.txn.spawnWithStorePool(func() {
+			defer held.release()
 			if c.sessionID > 0 {
 				if v, err := util.EvalFailpoint("beforeCommitSecondaries"); err == nil {
 					if s, ok := v.(string); !ok {
@@ -1121,6 +1135,7 @@ func (c *twoPhaseCommitter) doActionOnGroupMutations(bo *retry.Backoffer, action
 			}
 		})
 		if err != nil {
+			held.release()
 			logutil.BgLogger().Error("fail to create goroutine",
 				zap.Uint64("session", c.sessionID),
 				zap.Stringer("action type", action),
@@ -1674,9 +1689,11 @@ func (c *twoPhaseCommitter) cleanup(ctx context.Context) {
 			zap.Bool("isOnePC", c.isOnePC()))
 		return
 	}
+	held := c.txn.takeAllLocalLocks()
 	c.cleanWg.Add(1)
 	c.txn.spawn(func() {
 		defer c.cleanWg.Done()
+		defer held.release()
 
 		if _, err := util.EvalFailpoint("commitFailedSkipCleanup"); err == nil {
 			logutil.Logger(ctx).Info("[failpoint] injected skip cleanup secondaries on failure",
@@ -1845,10 +1862,16 @@ func (c *twoPhaseCommitter) execute(ctx context.Context) (err error) {
 	// than the snapshot TS of all existent readers. So we get a new timestamp
 	// from PD and plus one as our MinCommitTS.
 	// If `commitWaitUntilTSO > 0`, we also need to get a new timestamp from TSO to ensure the constraint satisfied.
+	var prewriteGroups []groupedMutations
 	if commitTSMayBeCalculated && (c.needLinearizability() || c.txn.commitWaitUntilTSO > 0) {
 		util.EvalFailpoint("getMinCommitTSFromTSO")
 		start := time.Now()
-		latestTS, err := c.txn.GetTimestampForCommit(bo, c.txn.GetScope())
+		var latestTS uint64
+		if clientParallelCommitFlag {
+			latestTS, prewriteGroups, err = c.prepareParallelPrewrite(bo)
+		} else {
+			latestTS, err = c.txn.GetTimestampForCommit(bo, c.txn.GetScope())
+		}
 		// If we fail to get a timestamp from PD, we just propagate the failure
 		// instead of falling back to the normal 2PC because a normal 2PC will
 		// also be likely to fail due to the same timestamp issue.
@@ -1894,7 +1917,7 @@ func (c *twoPhaseCommitter) execute(ctx context.Context) (err error) {
 
 	start := time.Now()
 
-	err = c.prewriteMutations(bo, c.mutations)
+	err = c.prewriteMutations(bo, c.mutations, prewriteGroups)
 
 	if err != nil {
 		if assertionFailed, ok := errors.Cause(err).(*tikverr.ErrAssertionFailed); ok {
@@ -2054,12 +2077,14 @@ func (c *twoPhaseCommitter) execute(ctx context.Context) (err error) {
 				zap.Uint64("sessionID", c.sessionID))
 			return nil
 		}
+		held := c.txn.takeAllLocalLocks()
 		c.txn.spawn(func() {
+			defer held.release()
 			if _, err := util.EvalFailpoint("asyncCommitDoNothing"); err == nil {
 				return
 			}
 			commitBo := retry.NewBackofferWithVars(c.store.Ctx(), CommitSecondaryMaxBackoff, c.txn.vars)
-			err := c.commitMutations(commitBo, c.mutations)
+			err := c.commitMutations(commitBo, c.mutations, held)
 			if err != nil {
 				logutil.Logger(ctx).Warn("2PC async commit failed", zap.Uint64("sessionID", c.sessionID),
 					zap.Uint64("startTS", c.startTS), zap.Uint64("commitTS", c.commitTS), zap.Error(err))
@@ -2070,13 +2095,40 @@ func (c *twoPhaseCommitter) execute(ctx context.Context) (err error) {
 	return c.commitTxn(ctx, commitDetail)
 }
 
+// Keep TSO retry and commitWaitUntilTSO in GetTimestampForCommit. Region
+// lookup has its own backoff because both operations may concurrently retry.
+func (c *twoPhaseCommitter) prepareParallelPrewrite(bo *retry.Backoffer) (uint64, []groupedMutations, error) {
+	groupBo, cancel := bo.Fork()
+	var groups []groupedMutations
+	var groupErr error
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		groups, groupErr = c.groupMutations(groupBo, c.mutations)
+		if c.isAsyncCommit() {
+			c.prewriteSecondaries = c.asyncSecondaries()
+		}
+	}()
+	defer func() { cancel(); <-done }()
+	ts, err := c.txn.GetTimestampForCommit(bo, c.txn.GetScope())
+	if err != nil {
+		return 0, nil, err
+	}
+	<-done
+	return ts, groups, groupErr
+}
+
 func (c *twoPhaseCommitter) commitTxn(ctx context.Context, commitDetail *util.CommitDetails) error {
 	c.txn.GetMemBuffer().GetMemDB().DiscardValues()
 	start := time.Now()
 
 	// Use the VeryLongMaxBackoff to commit the primary key.
 	commitBo := retry.NewBackofferWithVars(ctx, int(CommitMaxBackoff), c.txn.vars)
-	err := c.commitMutations(commitBo, c.mutations)
+	var held heldHandoverLocks
+	if c.txn.localLocks != nil {
+		held = c.txn.localLocks.held
+	}
+	err := c.commitMutations(commitBo, c.mutations, held)
 	commitDetail.CommitTime = time.Since(start)
 	if commitBo.GetTotalSleep() > 0 {
 		commitDetail.Mu.Lock()
@@ -2350,6 +2402,10 @@ func (batchExe *batchExecutor) startWorker(exitCh chan struct{}, ch chan error, 
 
 // process will start worker routine and collect results
 func (batchExe *batchExecutor) process(batches []batchMutations) error {
+	_, commit := batchExe.action.(actionCommit)
+	if (client.ClientArchOptEnabled() || (clientParallelCommitFlag && commit && batchExe.committer.isAsyncCommit())) && len(batches) <= batchExe.rateLim {
+		return batchExe.processFastUnthrottled(batches)
+	}
 	var err error
 	err = batchExe.initUtils()
 	if err != nil {
@@ -2417,6 +2473,80 @@ func (batchExe *batchExecutor) process(batches []batchMutations) error {
 				zap.NamedError("assertionFailed", assertionFailedErr),
 				zap.Error(err))
 		}
+		return err
+	}
+	return assertionFailedErr
+}
+
+// processFastUnthrottled executes unthrottled multi-region batches (len(batches) <= rateLim)
+// without allocating a RateLimit channel, exitCh, coordinator goroutine, or per-batch nested cancel contexts.
+func (batchExe *batchExecutor) processFastUnthrottled(batches []batchMutations) error {
+	var cancel context.CancelFunc
+	_, isPrewrite := batchExe.action.(actionPrewrite)
+	switch batchExe.action.(type) {
+	case actionPrewrite, actionPipelinedFlush:
+		batchExe.backoffer, cancel = batchExe.backoffer.Fork()
+		defer cancel()
+	}
+
+	runOne := func(batch batchMutations) error {
+		bo := batchExe.backoffer.Clone()
+		e := batchExe.action.handleSingleBatch(batchExe.committer, bo, batch)
+		if isPrewrite {
+			if boSleep := int64(bo.GetTotalSleep()) * int64(time.Millisecond); boSleep > 0 {
+				commitDetail := batchExe.committer.getDetail()
+				commitDetail.Mu.Lock()
+				if boSleep > commitDetail.Mu.CommitBackoffTime {
+					commitDetail.Mu.CommitBackoffTime = boSleep
+					commitDetail.Mu.PrewriteBackoffTypes = bo.GetTypes()
+				}
+				commitDetail.Mu.Unlock()
+			}
+		}
+		return e
+	}
+
+	spawnCnt := len(batches)
+	runLastInline := cancel == nil
+	if runLastInline {
+		spawnCnt = len(batches) - 1
+	}
+
+	ch := make(chan error, spawnCnt)
+	for i := 0; i < spawnCnt; i++ {
+		batch := batches[i]
+		go func() {
+			ch <- runOne(batch)
+		}()
+	}
+
+	var err, assertionFailedErr error
+	recordErr := func(e error) {
+		if e == nil {
+			return
+		}
+		if _, isAssertionFailed := errors.Cause(e).(*tikverr.ErrAssertionFailed); isAssertionFailed {
+			if assertionFailedErr == nil {
+				assertionFailedErr = e
+			}
+			return
+		}
+		if cancel != nil {
+			atomic.StoreUint32(&batchExe.committer.prewriteCancelled, 1)
+			cancel()
+		}
+		if err == nil {
+			err = e
+		}
+	}
+
+	if runLastInline {
+		recordErr(runOne(batches[len(batches)-1]))
+	}
+	for i := 0; i < spawnCnt; i++ {
+		recordErr(<-ch)
+	}
+	if err != nil {
 		return err
 	}
 	return assertionFailedErr

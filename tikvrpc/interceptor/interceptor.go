@@ -76,6 +76,12 @@ type RPCInterceptor interface {
 	Wrap(next RPCInterceptorFunc) RPCInterceptorFunc
 }
 
+// RPCBeforeHook is an optional zero-closure fast path for interceptors that only
+// inspect the target address and request before sending.
+type RPCBeforeHook interface {
+	BeforeRPC(target string, req *tikvrpc.Request)
+}
+
 type rpcInterceptorWrapper struct {
 	name string
 	fn   func(next RPCInterceptorFunc) RPCInterceptorFunc
@@ -205,8 +211,22 @@ var interceptorCtxKey = interceptorCtxKeyType{}
 
 // WithRPCInterceptor is a helper function used to bind RPCInterceptor with ctx.
 func WithRPCInterceptor(ctx context.Context, interceptor RPCInterceptor) context.Context {
+	if interceptor == nil {
+		return ctx
+	}
 	if v := ctx.Value(interceptorCtxKey); v != nil {
-		interceptor = ChainRPCInterceptors(v.(RPCInterceptor), interceptor)
+		existing := v.(RPCInterceptor)
+		if existing == interceptor {
+			return ctx
+		}
+		chain := ChainRPCInterceptors(existing, interceptor)
+		if rc, ok := chain.(*RPCInterceptorChain); ok && len(rc.chain) == 1 {
+			if rc.chain[0] == existing {
+				return ctx
+			}
+			return context.WithValue(ctx, interceptorCtxKey, rc.chain[0])
+		}
+		interceptor = chain
 	}
 	return context.WithValue(ctx, interceptorCtxKey, interceptor)
 }

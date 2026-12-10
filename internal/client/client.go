@@ -388,8 +388,16 @@ func (c *RPCClient) sendRequest(ctx context.Context, addr string, req *tikvrpc.R
 	// request to TiDB is not high frequency.
 	pri := req.GetResourceControlContext().GetOverridePriority()
 	if config.GetGlobalConfig().TiKVClient.MaxBatchSize > 0 && enableBatch {
+		if connPool.flatPool != nil && req.ForwardedHost == "" {
+			resp, handled, flatErr := connPool.flatPool.sendSync(ctx, req, timeout)
+			if handled {
+				return wrapErrConn(resp, flatErr)
+			}
+		}
 		if batchReq := req.ToBatchCommandsRequest(); batchReq != nil {
-			defer trace.StartRegion(ctx, req.Type.String()).End()
+			if trace.IsEnabled() {
+				defer trace.StartRegion(ctx, req.Type.String()).End()
+			}
 			return wrapErrConn(sendBatchRequest(ctx, addr, req.ForwardedHost, connPool.batchConn, storeMetrics.batchReqStage, batchReq, timeout, pri))
 		}
 	}

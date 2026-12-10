@@ -55,6 +55,7 @@ import (
 )
 
 type actionCommit struct {
+	held       heldHandoverLocks
 	retry      bool
 	isInternal bool
 }
@@ -165,7 +166,8 @@ func (action actionCommit) handleSingleBatch(c *twoPhaseCommitter, bo *retry.Bac
 			if same {
 				continue
 			}
-			return c.doActionOnMutations(bo, actionCommit{true, action.isInternal}, batch.mutations)
+			action.retry = true
+			return c.doActionOnMutations(bo, action, batch.mutations)
 		}
 
 		if resp.Resp == nil {
@@ -258,6 +260,7 @@ func (action actionCommit) handleSingleBatch(c *twoPhaseCommitter, bo *retry.Bac
 		break
 	}
 
+	action.held.releaseKeys(keys)
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	// Group that contains primary key is always the first.
@@ -275,12 +278,12 @@ func (actionCommit) isInterruptible() bool {
 	return false
 }
 
-func (c *twoPhaseCommitter) commitMutations(bo *retry.Backoffer, mutations CommitterMutations) error {
+func (c *twoPhaseCommitter) commitMutations(bo *retry.Backoffer, mutations CommitterMutations, held heldHandoverLocks) error {
 	if span := opentracing.SpanFromContext(bo.GetCtx()); span != nil && span.Tracer() != nil {
 		span1 := span.Tracer().StartSpan("twoPhaseCommitter.commitMutations", opentracing.ChildOf(span.Context()))
 		defer span1.Finish()
 		bo.SetCtx(opentracing.ContextWithSpan(bo.GetCtx(), span1))
 	}
 
-	return c.doActionOnMutations(bo, actionCommit{isInternal: c.txn.isInternal()}, mutations)
+	return c.doActionOnMutations(bo, actionCommit{isInternal: c.txn.isInternal(), held: held}, mutations)
 }
