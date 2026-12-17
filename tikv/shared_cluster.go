@@ -95,19 +95,8 @@ func (sc *SharedCluster) OpenKeyspaceStore(
 	if sc.closed.Load() {
 		return nil, errors.New("shared cluster is closed")
 	}
-	opts = append(opts,
-		withSharedRegionCache(sc.regionCache),
-		withSharedOracle(sc.oracle),
-		withSharedSafeTS(sc.safeTS),
-		withSharedPDHTTPClient(sc.pdHTTPClient),
-		withLazyTxnSafePoint(),
-		withBorrowedClients(),
-	)
+	opts = append(opts, func(s *KVStore) { s.shared = sc })
 	return NewKVStore(uuid, pdClient, NewMockSafePointKV(), tikvClient, opts...)
-}
-
-func withBorrowedClients() Option {
-	return func(s *KVStore) { s.borrowedClients = true }
 }
 
 // Close stops background work before releasing the cluster's clients.
@@ -138,7 +127,7 @@ func WithMaxCachedRegions(limit int) locate.RegionCacheOpt {
 
 // newSharedRegionCache creates a cluster-wide RegionCache storing raw physical
 // region keys and attaches its single ClientEventListener to rpcClient.
-// Co-hosted keyspace KVStores attach zero-goroutine views via withSharedRegionCache.
+// Co-hosted keyspace KVStores attach zero-goroutine views via OpenKeyspaceStore.
 func newSharedRegionCache(rawPDClient pd.Client, rpcClient Client, opts ...locate.RegionCacheOpt) *RegionCache {
 	if rpcClient != nil {
 		opts = append(opts, locate.WithRequestHealthFeedbackCallback(func(ctx context.Context, addr string) error {
@@ -372,55 +361,5 @@ func (sc *SharedSafeTSCache) updateOnce(ctx context.Context) {
 	}
 	for txnScope, storeIDs := range txnScopeMap {
 		sc.updateMinSafeTS(txnScope, storeIDs)
-	}
-}
-
-type kvStorePreInitOptions struct {
-	sharedRegionCache       *locate.RegionCache
-	sharedOracle            oracle.Oracle
-	sharedSafeTS            *SharedSafeTSCache
-	sharedPDHTTPClient      pdhttp.Client
-	lazyTxnSafePoint        bool
-	hasOracleUpdateInterval bool
-	oracleUpdateInterval    time.Duration
-}
-
-// withSharedRegionCache attaches a zero-goroutine keyspace view backed by a
-// shared cluster-wide physical RegionCache (created via newSharedRegionCache).
-func withSharedRegionCache(shared *RegionCache) Option {
-	return func(o *KVStore) {
-		o.preInit.sharedRegionCache = shared
-	}
-}
-
-// withSharedOracle reuses a shared cluster-wide Oracle instead of starting a
-// per-KVStore oracle updater goroutine. Closing the KVStore will not close o.
-func withSharedOracle(shared oracle.Oracle) Option {
-	return func(o *KVStore) {
-		o.preInit.sharedOracle = shared
-	}
-}
-
-// withSharedSafeTS reuses a shared cluster-wide SharedSafeTSCache instead of
-// starting a per-KVStore safeTSUpdater goroutine.
-func withSharedSafeTS(shared *SharedSafeTSCache) Option {
-	return func(o *KVStore) {
-		o.preInit.sharedSafeTS = shared
-	}
-}
-
-// withSharedPDHTTPClient reuses a shared cluster-wide PD HTTP client instead of
-// creating a per-KVStore HTTP client. Closing the KVStore will not close it.
-func withSharedPDHTTPClient(shared pdhttp.Client) Option {
-	return func(o *KVStore) {
-		o.preInit.sharedPDHTTPClient = shared
-	}
-}
-
-// withLazyTxnSafePoint disables the per-KVStore background txnSafePoint poller
-// goroutine and refreshes txnSafePoint lazily on CheckVisibility when stale.
-func withLazyTxnSafePoint() Option {
-	return func(o *KVStore) {
-		o.preInit.lazyTxnSafePoint = true
 	}
 }

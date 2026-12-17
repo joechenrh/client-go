@@ -164,7 +164,7 @@ type KVStore struct {
 		client Client
 	}
 	pdClient     pd.Client
-	pdHttpClient pdhttp.Client
+	pdHttpClient pdhttp.Client // Owned by this store.
 	regionCache  *locate.RegionCache
 	lockResolver *txnlock.LockResolver
 	txnLatches   *latch.LatchesScheduler
@@ -201,14 +201,20 @@ type KVStore struct {
 	// storeID -> *storeCacheRefreshTask, used to merge in-flight cache refreshes.
 	refreshTasks sync.Map
 
-	preInit                  kvStorePreInitOptions
-	borrowedClients          bool
-	sharedOracle             bool
-	sharedPDHTTPClient       bool
-	sharedSafeTS             *SharedSafeTSCache
-	lazyTxnSafePoint         bool
-	lastLazyRefreshFailNano  atomic.Int64
-	txnSafePointRefreshGroup singleflight.Group
+	preInit       kvStorePreInitOptions
+	shared        *SharedCluster // Non-nil when the store borrows cluster resources.
+	lazySafePoint *lazyTxnSafePointState
+}
+
+type kvStorePreInitOptions struct {
+	hasOracleUpdateInterval bool
+	oracleUpdateInterval    time.Duration
+}
+
+// Lazy refreshes are coalesced and throttled per keyspace.
+type lazyTxnSafePointState struct {
+	lastFailureNano atomic.Int64
+	refreshGroup    singleflight.Group
 }
 
 var _ Storage = (*KVStore)(nil)
@@ -272,10 +278,10 @@ func (s *KVStore) CheckVisibility(startTS uint64) error {
 	s.gcStateCacheMu.RUnlock()
 	diff := time.Since(lastCacheTime)
 
-	if s.lazyTxnSafePoint && diff > pollTxnSafePointInterval {
-		lastFail := s.lastLazyRefreshFailNano.Load()
+	if lazy := s.lazySafePoint; lazy != nil && diff > pollTxnSafePointInterval {
+		lastFail := lazy.lastFailureNano.Load()
 		if lastFail == 0 || time.Since(time.Unix(0, lastFail)) >= pollTxnSafePointQuickRepeatInterval {
-			_, _, _ = s.txnSafePointRefreshGroup.Do("refresh", func() (any, error) {
+			_, _, _ = lazy.refreshGroup.Do("refresh", func() (any, error) {
 				s.gcStateCacheMu.RLock()
 				fresh := time.Since(s.gcStateCacheMu.lastCacheTime) <= pollTxnSafePointInterval
 				s.gcStateCacheMu.RUnlock()
@@ -286,10 +292,10 @@ func (s *KVStore) CheckVisibility(startTS uint64) error {
 				defer cancel()
 				txnSafePoint, err := s.loadTxnSafePoint(ctx)
 				if err != nil {
-					s.lastLazyRefreshFailNano.Store(time.Now().UnixNano())
+					lazy.lastFailureNano.Store(time.Now().UnixNano())
 					return nil, err
 				}
-				s.lastLazyRefreshFailNano.Store(0)
+				lazy.lastFailureNano.Store(0)
 				s.UpdateTxnSafePointCache(txnSafePoint, time.Now())
 				return nil, nil
 			})
@@ -424,15 +430,8 @@ func NewKVStore(
 	}
 	loadOption(store, opt...)
 
-	if store.preInit.sharedPDHTTPClient != nil {
-		store.pdHttpClient = store.preInit.sharedPDHTTPClient
-		store.sharedPDHTTPClient = true
-	}
-	store.sharedSafeTS = store.preInit.sharedSafeTS
-	store.lazyTxnSafePoint = store.preInit.lazyTxnSafePoint
-
 	var o oracle.Oracle
-	if store.preInit.sharedOracle != nil {
+	if store.shared != nil {
 		if meta := codec.GetKeyspaceMeta(); meta != nil {
 			ksGroupID := constants.DefaultKeyspaceGroupID
 			if rawGroupID := meta.GetConfig()[constants.TSOKeyspaceGroupIDKey]; rawGroupID != "" {
@@ -454,8 +453,7 @@ func NewKVStore(
 					meta.GetName(), constants.TSOKeyspaceGroupIDKey, ksGroupID, sharedGroupID)
 			}
 		}
-		o = store.preInit.sharedOracle
-		store.sharedOracle = true
+		o = store.shared.oracle
 	} else {
 		var err error
 		o, err = oracles.NewPdOracle(pdClient, &oracles.PDOracleOptions{
@@ -476,7 +474,7 @@ func NewKVStore(
 	store.oracle = o
 	defer func() {
 		if retErr != nil {
-			if !store.sharedOracle {
+			if store.shared == nil {
 				store.oracle.Close()
 			}
 			if store.regionCache != nil {
@@ -487,8 +485,8 @@ func NewKVStore(
 	}()
 
 	var regionCache *locate.RegionCache
-	if store.preInit.sharedRegionCache != nil {
-		regionCache = store.preInit.sharedRegionCache.NewKeyspaceView(pdClient)
+	if store.shared != nil {
+		regionCache = store.shared.regionCache.NewKeyspaceView(pdClient)
 	} else {
 		regionCache = locate.NewRegionCache(pdClient, locate.WithRequestHealthFeedbackCallback(func(ctx context.Context, addr string) error {
 			return requestHealthFeedbackFromKVClient(ctx, addr, tikvclient)
@@ -507,19 +505,18 @@ func NewKVStore(
 	}
 	store.UpdateTxnSafePointCache(txnSafePoint, time.Now())
 	store.clientMu.client = client.NewReqCollapse(client.NewInterceptedClient(tikvclient))
-	if store.preInit.sharedRegionCache == nil {
+	if store.shared == nil {
 		store.clientMu.client.SetEventListener(regionCache.GetClientEventListener())
 	}
 
 	store.lockResolver = txnlock.NewLockResolver(store)
 
-	if !store.lazyTxnSafePoint {
-		store.wg.Add(1)
+	if store.shared == nil {
+		store.wg.Add(2)
 		go store.runTxnSafePointUpdater()
-	}
-	if store.sharedSafeTS == nil {
-		store.wg.Add(1)
 		go store.safeTSUpdater()
+	} else {
+		store.lazySafePoint = &lazyTxnSafePointState{}
 	}
 
 	return store, nil
@@ -645,7 +642,7 @@ func (s *KVStore) Close() error {
 	s.stopRefreshTasks()
 	s.wg.Wait()
 
-	if !s.sharedOracle {
+	if s.shared == nil {
 		s.oracle.Close()
 	}
 	if s.txnLatches != nil {
@@ -657,19 +654,19 @@ func (s *KVStore) Close() error {
 	s.regionCache.Close()
 
 	// SharedCluster lends both keyspace clients to the store.
-	if !s.borrowedClients {
+	if s.shared == nil {
 		if err := s.GetTiKVClient().Close(); err != nil {
 			return err
 		}
 	}
 
-	if s.pdHttpClient != nil && !s.sharedPDHTTPClient {
+	if s.pdHttpClient != nil {
 		s.pdHttpClient.Close()
 	}
 	if _, err := util.EvalFailpoint("checkRegionCacheClosedBeforePDClose"); err == nil && !s.regionCache.IsBackgroundRunnerClosed() {
 		panic("region cache is not closed before closing pd client")
 	}
-	if !s.borrowedClients {
+	if s.shared == nil {
 		s.pdClient.Close()
 	}
 
@@ -780,6 +777,9 @@ func (s *KVStore) GetPDClient() pd.Client {
 
 // GetPDHTTPClient returns the PD HTTP client.
 func (s *KVStore) GetPDHTTPClient() pdhttp.Client {
+	if s.shared != nil && s.shared.pdHTTPClient != nil {
+		return s.shared.pdHTTPClient
+	}
 	return s.pdHttpClient
 }
 
@@ -838,8 +838,8 @@ func (s *KVStore) GetTiKVClient() (client Client) {
 
 // GetMinSafeTS return the minimal safeTS of the storage with given txnScope.
 func (s *KVStore) GetMinSafeTS(txnScope string) uint64 {
-	if s.sharedSafeTS != nil {
-		return s.sharedSafeTS.GetMinSafeTS(txnScope)
+	if s.shared != nil {
+		return s.shared.safeTS.GetMinSafeTS(txnScope)
 	}
 	if val, ok := s.minSafeTS.Load(txnScope); ok {
 		return val.(uint64)

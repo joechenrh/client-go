@@ -28,10 +28,7 @@ import (
 	tikverr "github.com/tikv/client-go/v2/error"
 	"github.com/tikv/client-go/v2/internal/mockstore/mocktikv"
 	"github.com/tikv/client-go/v2/oracle"
-	"github.com/tikv/client-go/v2/oracle/oracles"
 	"github.com/tikv/client-go/v2/testutils"
-	"github.com/tikv/client-go/v2/tikvrpc"
-	"github.com/tikv/client-go/v2/util/async"
 	pd "github.com/tikv/pd/client"
 	"github.com/tikv/pd/client/clients/gc"
 	"github.com/tikv/pd/client/constants"
@@ -101,37 +98,15 @@ func (c *mockGCStatesClient) GetGCState(_ context.Context, _ ...gc.GCStatesAPIOp
 	}, nil
 }
 
-type nonClosingClient struct {
-	Client
-}
-
-func (nonClosingClient) Close() error { return nil }
-
-func (c nonClosingClient) SendRequestAsync(ctx context.Context, addr string, req *tikvrpc.Request, cb async.Callback[*tikvrpc.Response]) {
-	c.Client.SendRequestAsync(ctx, addr, req, cb)
-}
-
 func TestSharedClusterZeroGoroutinesPerKeyspace(t *testing.T) {
 	rpcCli, cluster, rawPD, err := testutils.NewMockTiKV("", nil)
 	require.NoError(t, err)
-	defer rawPD.Close()
-	defer func() { _ = rpcCli.Close() }()
-
 	mocktikv.BootstrapWithSingleStore(cluster)
-
-	sharedOracle, err := oracles.NewPdOracle(rawPD, &oracles.PDOracleOptions{
-		UpdateInterval: defaultOracleUpdateInterval,
-	})
+	sc, err := NewSharedCluster(rawPD, nil, rpcCli, defaultOracleUpdateInterval)
 	require.NoError(t, err)
-	defer sharedOracle.Close()
+	defer sc.Close()
 
-	sharedRC := newSharedRegionCache(rawPD, rpcCli)
-	defer sharedRC.Close()
-
-	sharedSafeTS := newSharedSafeTSCache(rawPD, nil, rpcCli, sharedRC)
-	defer sharedSafeTS.Close()
-
-	sharedSafeTS.setMinSafeTS(oracle.GlobalTxnScope, 123456)
+	sc.SafeTS().setMinSafeTS(oracle.GlobalTxnScope, 123456)
 
 	const numKeyspaces = 10
 	ksByName := make(map[string]*keyspacepb.KeyspaceMeta, numKeyspaces)
@@ -165,16 +140,7 @@ func TestSharedClusterZeroGoroutinesPerKeyspace(t *testing.T) {
 		codecPD, err := NewCodecPDClientWithKeyspace(ModeTxn, ksPD, name)
 		require.NoError(t, err)
 
-		s, err := NewKVStore(
-			"test-"+name,
-			codecPD,
-			NewMockSafePointKV(),
-			nonClosingClient{Client: rpcCli},
-			withSharedRegionCache(sharedRC),
-			withSharedOracle(sharedOracle),
-			withSharedSafeTS(sharedSafeTS),
-			withLazyTxnSafePoint(),
-		)
+		s, err := sc.OpenKeyspaceStore("test-"+name, codecPD, rpcCli)
 		require.NoError(t, err)
 		stores = append(stores, s)
 	}
@@ -189,7 +155,7 @@ func TestSharedClusterZeroGoroutinesPerKeyspace(t *testing.T) {
 		numKeyspaces, beforeG, afterG)
 
 	// Verify shared oracle, shared safeTS, and shared regionCache delegation.
-	require.Equal(t, sharedOracle, stores[0].GetOracle())
+	require.Same(t, sc.Oracle(), stores[0].GetOracle())
 	require.Equal(t, uint64(123456), stores[0].GetMinSafeTS(oracle.GlobalTxnScope))
 	require.Equal(t, uint64(123456), stores[numKeyspaces-1].GetMinSafeTS(oracle.GlobalTxnScope))
 
@@ -227,7 +193,7 @@ func TestSharedClusterZeroGoroutinesPerKeyspace(t *testing.T) {
 	for i := 0; i < numKeyspaces/2; i++ {
 		require.NoError(t, stores[i].Close())
 	}
-	require.False(t, sharedRC.IsBackgroundRunnerClosed())
+	require.False(t, sc.RegionCache().IsBackgroundRunnerClosed())
 
 	ts, err := stores[numKeyspaces-1].CurrentTimestamp(oracle.GlobalTxnScope)
 	require.NoError(t, err)
@@ -245,20 +211,10 @@ func TestSharedClusterZeroGoroutinesPerKeyspace(t *testing.T) {
 func TestSharedClusterLazyTxnSafePointDegradation(t *testing.T) {
 	rpcCli, cluster, rawPD, err := testutils.NewMockTiKV("", nil)
 	require.NoError(t, err)
-	defer rawPD.Close()
-	defer func() { _ = rpcCli.Close() }()
 	mocktikv.BootstrapWithSingleStore(cluster)
-
-	sharedOracle, err := oracles.NewPdOracle(rawPD, &oracles.PDOracleOptions{
-		UpdateInterval: defaultOracleUpdateInterval,
-	})
+	sc, err := NewSharedCluster(rawPD, nil, rpcCli, defaultOracleUpdateInterval)
 	require.NoError(t, err)
-	defer sharedOracle.Close()
-
-	sharedRC := newSharedRegionCache(rawPD, rpcCli)
-	defer sharedRC.Close()
-	sharedSafeTS := newSharedSafeTSCache(rawPD, nil, rpcCli, sharedRC)
-	defer sharedSafeTS.Close()
+	defer sc.Close()
 
 	var gcCalls atomic.Int32
 	var txnSP atomic.Uint64
@@ -282,16 +238,7 @@ func TestSharedClusterLazyTxnSafePointDegradation(t *testing.T) {
 	codecPD, err := NewCodecPDClientWithKeyspace(ModeTxn, ksPD, "ks_lazy")
 	require.NoError(t, err)
 
-	s, err := NewKVStore(
-		"test-lazy-sp",
-		codecPD,
-		NewMockSafePointKV(),
-		nonClosingClient{Client: rpcCli},
-		withSharedRegionCache(sharedRC),
-		withSharedOracle(sharedOracle),
-		withSharedSafeTS(sharedSafeTS),
-		withLazyTxnSafePoint(),
-	)
+	s, err := sc.OpenKeyspaceStore("test-lazy-sp", codecPD, rpcCli)
 	require.NoError(t, err)
 	defer func() { require.NoError(t, s.Close()) }()
 	require.Equal(t, int32(1), gcCalls.Load())
@@ -319,7 +266,7 @@ func TestSharedClusterLazyTxnSafePointDegradation(t *testing.T) {
 	// 4. After PD recovers and cooldown passes, CheckVisibility refreshes and enforces new safePoint.
 	gcErr.Store(nil)
 	txnSP.Store(4000)
-	s.lastLazyRefreshFailNano.Store(0)
+	s.lazySafePoint.lastFailureNano.Store(0)
 	require.NoError(t, s.CheckVisibility(5000))
 	err = s.CheckVisibility(3000)
 	var aborted *tikverr.ErrTxnAbortedByGC
@@ -337,11 +284,10 @@ func (d mockGroupDiscovery) GetKeyspaceGroupID() uint32 { return d.groupID }
 func TestSharedClusterOracleKeyspaceGroup(t *testing.T) {
 	rpc, cluster, rawPD, err := testutils.NewMockTiKV("", nil)
 	require.NoError(t, err)
-	defer rawPD.Close()
-	defer rpc.Close()
 	mocktikv.BootstrapWithSingleStore(cluster)
-	sharedOracle := oracles.NewLocalOracle()
-	defer sharedOracle.Close()
+	sc, err := NewSharedCluster(rawPD, nil, rpc, defaultOracleUpdateInterval)
+	require.NoError(t, err)
+	defer sc.Close()
 
 	for _, tc := range []struct {
 		name, group string
@@ -372,8 +318,7 @@ func TestSharedClusterOracleKeyspaceGroup(t *testing.T) {
 			}
 			codecPD, err := NewCodecPDClientWithKeyspace(ModeTxn, ksPD, "foo")
 			require.NoError(t, err)
-			store, err := NewKVStore("test-foo", codecPD, NewMockSafePointKV(),
-				nonClosingClient{rpc}, withSharedOracle(sharedOracle))
+			store, err := sc.OpenKeyspaceStore("test-foo", codecPD, rpc)
 			if store != nil {
 				defer func() { require.NoError(t, store.Close()) }()
 			}
@@ -384,7 +329,7 @@ func TestSharedClusterOracleKeyspaceGroup(t *testing.T) {
 				return
 			}
 			require.NoError(t, err)
-			require.Same(t, sharedOracle, store.GetOracle())
+			require.Same(t, sc.Oracle(), store.GetOracle())
 		})
 	}
 }
@@ -408,6 +353,32 @@ func (c *countedHTTPClient) Close() { c.closes.Add(1) }
 
 func (c *countedHTTPClient) GetMinResolvedTSByStoresIDs(context.Context, []uint64) (uint64, map[uint64]uint64, error) {
 	return 1, nil, nil
+}
+
+func TestSharedClusterStoreOwnedHTTPClient(t *testing.T) {
+	rpc, cluster, raw, err := testutils.NewMockTiKV("", nil)
+	require.NoError(t, err)
+	mocktikv.BootstrapWithSingleStore(cluster)
+	sc, err := NewSharedCluster(raw, nil, rpc, defaultOracleUpdateInterval)
+	require.NoError(t, err)
+	defer sc.Close()
+
+	p := &mockKeyspacePD{
+		Client:        raw,
+		gcStateCalls:  new(atomic.Int32),
+		txnSafePoints: map[uint32]*atomic.Uint64{42: {}},
+		ksByName: map[string]*keyspacepb.KeyspaceMeta{
+			"foo": {Name: "foo", Keyspace: &keyspacepb.KeyspaceMeta_Id{Id: 42}},
+		},
+	}
+	codec, err := NewCodecPDClientWithKeyspace(ModeTxn, p, "foo")
+	require.NoError(t, err)
+	h := &countedHTTPClient{}
+	store, err := sc.OpenKeyspaceStore("foo", codec, rpc, func(s *KVStore) { s.pdHttpClient = h })
+	require.NoError(t, err)
+	require.Same(t, h, store.GetPDHTTPClient())
+	require.NoError(t, store.Close())
+	require.Equal(t, int32(1), h.closes.Load())
 }
 
 func TestSharedClusterKeyspaceStores(t *testing.T) {
@@ -463,7 +434,7 @@ func TestSharedClusterKeyspaceStores(t *testing.T) {
 	require.Zero(t, h.closes.Load())
 	require.False(t, sc.RegionCache().IsBackgroundRunnerClosed())
 	require.NoError(t, sc.SafeTS().ctx.Err())
-	require.Same(t, sc.SafeTS(), b.sharedSafeTS)
+	require.Same(t, h, b.GetPDHTTPClient())
 	require.Same(t, sc.Oracle(), b.GetOracle())
 	_, err = b.CurrentTimestamp(oracle.GlobalTxnScope)
 	require.NoError(t, err)
