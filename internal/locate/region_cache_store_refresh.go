@@ -140,8 +140,8 @@ const (
 
 // WorkStoreMatchOnStore returns the cached match if id still works on storeID.
 func (c *RegionCache) WorkStoreMatchOnStore(id RegionVerID, storeID uint64) (WorkStoreMatch, bool) {
-	r := c.GetCachedRegionWithRLock(id)
-	if r == nil || r.meta == nil || r.isCacheTTLExpired(time.Now().Unix()) {
+	r := c.getPhysicalRegionWithRLock(id)
+	if r == nil || r.meta == nil || !c.regionBelongsToView(r) || r.isCacheTTLExpired(time.Now().Unix()) {
 		return WorkStoreMatch{}, false
 	}
 	rs := r.getStore()
@@ -173,14 +173,9 @@ func (c *RegionCache) WorkStoreMatchOnStore(id RegionVerID, storeID uint64) (Wor
 
 // ClassifyWorkStore reports whether a cached region still works on storeID.
 func (c *RegionCache) ClassifyWorkStore(id RegionVerID, storeID uint64) WorkStoreMatchState {
-	r := c.GetCachedRegionWithRLock(id)
-	if r == nil || r.meta == nil || r.isCacheTTLExpired(time.Now().Unix()) {
+	r := c.getPhysicalRegionWithRLock(id)
+	if r == nil || r.meta == nil || !c.regionBelongsToView(r) || r.isCacheTTLExpired(time.Now().Unix()) {
 		return WorkStoreGone
-	}
-	if c.shared != nil && c.codec != nil {
-		if _, _, err := c.codec.DecodeRegionRange(r.StartKey(), r.EndKey()); err != nil {
-			return WorkStoreGone
-		}
 	}
 	rs := r.getStore()
 	if rs == nil || int(rs.workTiKVIdx) >= rs.accessStoreNum(tiKVOnly) {
@@ -269,11 +264,8 @@ func (c *RegionCache) ApplyLeaderIfOnStore(id RegionVerID, leader *metapb.Peer, 
 	if leader == nil {
 		return false, false
 	}
-	r := c.GetCachedRegionWithRLock(id)
-	if r == nil {
-		return false, false
-	}
-	if r.isCacheTTLExpired(time.Now().Unix()) {
+	r := c.getPhysicalRegionWithRLock(id)
+	if r == nil || !c.regionBelongsToView(r) || r.isCacheTTLExpired(time.Now().Unix()) {
 		return false, false
 	}
 	return r.switchWorkLeaderToPeerIfOnStore(leader, oldStoreID)

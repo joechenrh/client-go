@@ -15,6 +15,7 @@
 package locate
 
 import (
+	"bytes"
 	"sync/atomic"
 
 	"github.com/pingcap/kvproto/pkg/kvrpcpb"
@@ -60,6 +61,14 @@ func (c *RegionCache) NewKeyspaceView(pdClient pd.Client) *RegionCache {
 		bg:                            root.bg,
 		clusterID:                     root.clusterID,
 	}
+}
+
+func (c *RegionCache) regionBelongsToView(r *Region) bool {
+	if c.shared == nil || c.codec == nil {
+		return true
+	}
+	_, _, err := c.codec.DecodeRegionRange(r.StartKey(), r.EndKey())
+	return err == nil
 }
 
 func (c *RegionCache) isV2View() bool {
@@ -128,18 +137,22 @@ func (c *RegionCache) decodeMetaForShared(meta *metapb.Region) (*metapb.Region, 
 }
 
 func (c *RegionCache) decodeRegionForShared(r *Region) (*Region, error) {
-	if r == nil || c.codec == nil {
-		return r, nil
-	}
-	decodedStart, decodedEnd, err := c.codec.DecodeRegionRange(r.StartKey(), r.EndKey())
-	if err != nil {
-		return nil, err
+	if r == nil {
+		return nil, nil
 	}
 	metaCopy := *r.meta
-	metaCopy.StartKey = decodedStart
-	metaCopy.EndKey = decodedEnd
+	if c.codec != nil {
+		start, end, err := c.codec.DecodeRegionRange(r.StartKey(), r.EndKey())
+		if err != nil {
+			return nil, err
+		}
+		metaCopy.StartKey, metaCopy.EndKey = start, end
+	}
+	// A pass-through codec may return the B-tree's own key slices.
+	metaCopy.StartKey = bytes.Clone(metaCopy.StartKey)
+	metaCopy.EndKey = bytes.Clone(metaCopy.EndKey)
 	rs := r.getStore()
-	if rs != nil && rs.buckets != nil {
+	if c.codec != nil && rs != nil && rs.buckets != nil {
 		bCopy := *rs.buckets
 		decodedKeys, berr := c.codec.DecodeBucketKeys(rs.buckets.Keys)
 		if berr != nil {
@@ -279,6 +292,9 @@ func (c *RegionCache) batchLoadRegionsWithKeyRangesShared(bo *retry.Backoffer, k
 }
 
 func (c *RegionCache) getTiKVRPCContextShared(bo *retry.Backoffer, id RegionVerID, replicaRead kv.ReplicaReadType, followerStoreSeed uint32, opts ...StoreSelectorOption) (*RPCContext, error) {
+	if r := c.getPhysicalRegionWithRLock(id); r == nil || !c.regionBelongsToView(r) {
+		return nil, nil
+	}
 	ctx, err := c.shared.GetTiKVRPCContext(bo, id, replicaRead, followerStoreSeed, opts...)
 	if err != nil || ctx == nil {
 		return ctx, err
@@ -292,6 +308,9 @@ func (c *RegionCache) getTiKVRPCContextShared(bo *retry.Backoffer, id RegionVerI
 }
 
 func (c *RegionCache) getTiFlashRPCContextShared(bo *retry.Backoffer, id RegionVerID, loadBalance bool, labelFilter LabelFilter) (*RPCContext, TiFlashRPCContextUnavailableDetail, error) {
+	if r := c.getPhysicalRegionWithRLock(id); r == nil || !c.regionBelongsToView(r) {
+		return nil, TiFlashRPCContextUnavailableDetail{Reason: TiFlashRPCContextUnavailableCachedRegionMissing}, nil
+	}
 	ctx, detail, err := c.shared.GetTiFlashRPCContext(bo, id, loadBalance, labelFilter)
 	if err != nil || ctx == nil {
 		return ctx, detail, err
@@ -315,11 +334,14 @@ func (c *RegionCache) getTiFlashRPCContextShared(bo *retry.Backoffer, id RegionV
 // Regions strictly interior to the keyspace have non-empty StartKey and EndKey
 // and can be losslessly re-encoded and inserted into the shared cache directly.
 func (c *RegionCache) onRegionEpochNotMatchShared(bo *retry.Backoffer, ctx *RPCContext, currentRegions []*metapb.Region) (bool, error) {
+	if r := c.getPhysicalRegionWithRLock(ctx.Region); r != nil && !c.regionBelongsToView(r) {
+		return false, nil
+	}
 	if c.codec == nil {
 		return c.shared.OnRegionEpochNotMatch(bo, ctx, currentRegions)
 	}
 	if len(currentRegions) == 0 {
-		c.shared.InvalidateCachedRegionWithReason(ctx.Region, EpochNotMatch)
+		c.InvalidateCachedRegionWithReason(ctx.Region, EpochNotMatch)
 		return false, nil
 	}
 	for _, meta := range currentRegions {
@@ -334,7 +356,7 @@ func (c *RegionCache) onRegionEpochNotMatchShared(bo *retry.Backoffer, ctx *RPCC
 	encoded := make([]*metapb.Region, 0, len(currentRegions))
 	for _, meta := range currentRegions {
 		if c.isV2View() && (len(meta.StartKey) == 0 || len(meta.EndKey) == 0) {
-			c.shared.InvalidateCachedRegionWithReason(ctx.Region, EpochNotMatch)
+			c.InvalidateCachedRegionWithReason(ctx.Region, EpochNotMatch)
 			return false, nil
 		}
 		encStart, encEnd := c.encodeRangeForShared(meta.StartKey, meta.EndKey)

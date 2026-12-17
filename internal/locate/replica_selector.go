@@ -74,8 +74,8 @@ func disableReadFeaturesForNextGen(req *tikvrpc.Request) {
 func newReplicaSelector(
 	regionCache *RegionCache, regionID RegionVerID, req *tikvrpc.Request, opts ...StoreSelectorOption,
 ) (*replicaSelector, error) {
-	cachedRegion := regionCache.GetCachedRegionWithRLock(regionID)
-	if cachedRegion == nil || !cachedRegion.isValid() {
+	cachedRegion := regionCache.getPhysicalRegionWithRLock(regionID)
+	if cachedRegion == nil || !regionCache.regionBelongsToView(cachedRegion) || !cachedRegion.isValid() {
 		return nil, nil
 	}
 	decodedMeta := cachedRegion.meta

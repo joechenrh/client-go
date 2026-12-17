@@ -69,6 +69,7 @@ import (
 	"github.com/tikv/client-go/v2/util/intest"
 	pd "github.com/tikv/pd/client"
 	"github.com/tikv/pd/client/clients/gc"
+	"github.com/tikv/pd/client/constants"
 	pdhttp "github.com/tikv/pd/client/http"
 	"github.com/tikv/pd/client/opt"
 	"github.com/tikv/pd/client/pkg/caller"
@@ -422,6 +423,27 @@ func NewKVStore(
 
 	var o oracle.Oracle
 	if store.preInit.sharedOracle != nil {
+		if meta := codec.GetKeyspaceMeta(); meta != nil {
+			ksGroupID := constants.DefaultKeyspaceGroupID
+			if rawGroupID := meta.GetConfig()[constants.TSOKeyspaceGroupIDKey]; rawGroupID != "" {
+				id, err := strconv.ParseUint(rawGroupID, 10, 32)
+				if err != nil {
+					cancel()
+					return nil, errors.Wrapf(err, "keyspace %q has invalid %s %q",
+						meta.GetName(), constants.TSOKeyspaceGroupIDKey, rawGroupID)
+				}
+				ksGroupID = uint32(id)
+			}
+			sharedGroupID := constants.DefaultKeyspaceGroupID
+			if sd := pdClient.GetServiceDiscovery(); sd != nil {
+				sharedGroupID = sd.GetKeyspaceGroupID()
+			}
+			if ksGroupID != sharedGroupID {
+				cancel()
+				return nil, errors.Errorf("keyspace %q %s %d does not match the shared oracle's TSO keyspace group %d",
+					meta.GetName(), constants.TSOKeyspaceGroupIDKey, ksGroupID, sharedGroupID)
+			}
+		}
 		o = store.preInit.sharedOracle
 		store.sharedOracle = true
 	} else {

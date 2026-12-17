@@ -70,6 +70,16 @@ func NewCodecPDClientWithKeyspace(mode apicodec.Mode, client pd.Client, keyspace
 	if err != nil {
 		return nil, err
 	}
+	name := apicodec.BuildKeyspaceName(keyspace)
+	if state := keyspaceMeta.GetState(); state != keyspacepb.KeyspaceState_ENABLED {
+		return nil, errors.Errorf("keyspace %q is %s, expected ENABLED", name, state)
+	}
+	if keyspaceMeta.GetKeyspaceIdentity() != nil {
+		return nil, errors.Errorf("keyspace %q uses an API V3 keyspace identity, which is not supported", name)
+	}
+	if got := keyspaceMeta.GetName(); got != "" && got != name {
+		return nil, errors.Errorf("PD returned metadata for keyspace %q, expected %q", got, name)
+	}
 	codec, err := apicodec.NewCodecV2(mode, keyspaceMeta)
 	if err != nil {
 		return nil, err

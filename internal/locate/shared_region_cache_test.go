@@ -27,6 +27,7 @@ import (
 	"github.com/tikv/client-go/v2/internal/apicodec"
 	"github.com/tikv/client-go/v2/internal/mockstore/mocktikv"
 	"github.com/tikv/client-go/v2/kv"
+	"github.com/tikv/client-go/v2/tikvrpc"
 	pd "github.com/tikv/pd/client"
 	"github.com/tikv/pd/client/clients/router"
 	"github.com/tikv/pd/client/opt"
@@ -349,4 +350,121 @@ func TestSharedRegionCacheWorkStoreAndOutOfBoundSafety(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+}
+
+func TestSharedRegionCacheRegionIsolation(t *testing.T) {
+	mvccStore := mocktikv.MustNewMVCCStore()
+	defer mvccStore.Close()
+	cluster := mocktikv.NewCluster(mvccStore)
+	stores, _, first, _ := mocktikv.BootstrapWithMultiStores(cluster, 2)
+	rawPD := mocktikv.NewPDClient(cluster)
+	defer rawPD.Close()
+	root := NewSharedRegionCache(rawPD)
+	defer root.Close()
+	pd1, codec1 := newAPIv2CodecPDClient(t, rawPD, 101, "ks1")
+	pd2, codec2 := newAPIv2CodecPDClient(t, rawPD, 102, "ks2")
+	view1, view2 := root.NewKeyspaceView(pd1), root.NewKeyspaceView(pd2)
+
+	// The middle region spans [ks1/m, ks2/k). Each view sees one non-empty boundary.
+	middle, peers := cluster.AllocID(), cluster.AllocIDs(2)
+	cluster.SplitRaw(first, middle, codec1.EncodeRegionKey([]byte("m")), peers, peers[0])
+	last, peers := cluster.AllocID(), cluster.AllocIDs(2)
+	cluster.SplitRaw(middle, last, codec2.EncodeRegionKey([]byte("k")), peers, peers[0])
+	bo := retry.NewBackoffer(context.Background(), 5000)
+	loc, err := view1.LocateKey(bo, []byte("z"))
+	require.NoError(t, err)
+	require.Equal(t, middle, loc.Region.GetID())
+	physical := root.GetCachedRegionWithRLock(loc.Region)
+	selector, err := newReplicaSelector(view1, loc.Region, &tikvrpc.Request{Type: tikvrpc.CmdGet})
+	require.NoError(t, err)
+	require.NotNil(t, selector)
+	require.Same(t, physical, selector.region)
+	require.Equal(t, []byte("m"), selector.decodedMeta.StartKey)
+	require.Empty(t, selector.decodedMeta.EndKey)
+
+	r1 := view1.GetCachedRegionWithRLock(loc.Region)
+	require.NotNil(t, r1)
+	require.Equal(t, []byte("m"), r1.StartKey())
+	require.Empty(t, r1.EndKey())
+	r1.StartKey()[0] = 'x'
+	r2 := view2.GetCachedRegionWithRLock(loc.Region)
+	require.NotNil(t, r2)
+	require.Empty(t, r2.StartKey())
+	require.Equal(t, []byte("k"), r2.EndKey())
+	r2.EndKey()[0] = 'x'
+
+	// The raw codec returns its input slices, so both boundaries must be copied.
+	raw := root.NewKeyspaceView(rawPD).GetCachedRegionWithRLock(loc.Region)
+	raw.StartKey()[0]++
+	raw.EndKey()[0]++
+	require.Equal(t, codec1.EncodeRegionKey([]byte("m")), physical.StartKey())
+	require.Equal(t, codec2.EncodeRegionKey([]byte("k")), physical.EndKey())
+	require.Equal(t, []byte("m"), view1.GetCachedRegionWithRLock(loc.Region).StartKey())
+	require.Equal(t, []byte("k"), view2.GetCachedRegionWithRLock(loc.Region).EndKey())
+
+	ks2, err := view2.LocateKey(bo, []byte("z"))
+	require.NoError(t, err)
+	id := ks2.Region
+	require.Nil(t, view1.GetCachedRegionWithRLock(id))
+	require.Equal(t, WorkStoreGone, view1.ClassifyWorkStore(id, stores[0]))
+	_, ok := view1.WorkStoreMatchOnStore(id, stores[0])
+	require.False(t, ok)
+	ctx, err := view2.GetTiKVRPCContext(bo, id, kv.ReplicaReadLeader, 0)
+	require.NoError(t, err)
+	require.NotNil(t, ctx)
+	other := ctx.Meta.Peers[1]
+	view1.UpdateLeader(id, other, 0)
+	require.Equal(t, stores[0], root.GetCachedRegionWithRLock(id).GetLeaderStoreID())
+	applied, moved := view1.ApplyLeaderIfOnStore(id, other, stores[0])
+	require.False(t, applied)
+	require.False(t, moved)
+	all, ready := view1.GetAllValidTiFlashStores(id, ctx.Store, nil)
+	require.Empty(t, all)
+	require.Empty(t, ready)
+	flashCtx, detail, err := view1.GetTiFlashRPCContext(bo, id, true, nil)
+	require.NoError(t, err)
+	require.Nil(t, flashCtx)
+	require.Equal(t, TiFlashRPCContextUnavailableCachedRegionMissing, detail.Reason)
+	view1.OnSendFail(bo, ctx, true, nil)
+	_, err = view1.OnRegionEpochNotMatch(bo, ctx, nil)
+	require.NoError(t, err)
+	view1.InvalidateCachedRegion(id)
+	require.True(t, root.GetCachedRegionWithRLock(id).isValid())
+	require.Equal(t, stores[0], view2.GetCachedRegionWithRLock(id).GetLeaderStoreID())
+
+	ks1, err := view1.LocateKey(bo, []byte("a"))
+	require.NoError(t, err)
+	id = ks1.Region
+	leader := root.GetCachedRegionWithRLock(id).GetMeta().Peers[1]
+	view1.UpdateLeader(id, leader, 0)
+	require.Equal(t, stores[1], root.GetCachedRegionWithRLock(id).GetLeaderStoreID())
+	require.Equal(t, stores[1], view1.GetCachedRegionWithRLock(id).GetLeaderStoreID())
+	view1.InvalidateCachedRegion(id)
+	require.False(t, root.GetCachedRegionWithRLock(id).isValid())
+	require.False(t, view1.GetCachedRegionWithRLock(id).isValid())
+}
+
+func TestSharedRegionCacheForeignBucketRefresh(t *testing.T) {
+	rawPD := mocktikv.NewPDClient(nil)
+	defer rawPD.Close()
+	pd1, _ := newAPIv2CodecPDClient(t, rawPD, 101, "ks1")
+	_, codec2 := newAPIv2CodecPDClient(t, rawPD, 102, "ks2")
+	root := NewTestRegionCache()
+	var calls atomic.Int32
+	root.pdClient = &inspectedPDClient{
+		getRegionByID: func(context.Context, pd.Client, uint64, ...opt.GetRegionOption) (*router.Region, error) {
+			calls.Add(1)
+			return nil, nil
+		},
+	}
+	start, end := codec2.EncodeRegionRange(nil, nil)
+	r := &Region{meta: &metapb.Region{Id: 1, StartKey: start, EndKey: end}}
+	r.setStore(&regionStore{})
+	root.mu.regions[r.VerID()] = r
+
+	view := root.NewKeyspaceView(pd1)
+	view.UpdateBucketsIfNeeded(r.VerID(), 0, 1)
+	view.OnBucketVersionNotMatch(&RPCContext{Region: r.VerID()}, 1, nil)
+	root.Close() // Wait for any scheduled refresh to finish.
+	require.Zero(t, calls.Load())
 }

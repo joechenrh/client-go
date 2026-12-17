@@ -955,7 +955,7 @@ func (c *RegionCache) GetTiKVRPCContext(bo *retry.Backoffer, id RegionVerID, rep
 	if c.shared != nil {
 		return c.getTiKVRPCContextShared(bo, id, replicaRead, followerStoreSeed, opts...)
 	}
-	cachedRegion := c.GetCachedRegionWithRLock(id)
+	cachedRegion := c.getPhysicalRegionWithRLock(id)
 	if !cachedRegion.isValid() {
 		return nil, nil
 	}
@@ -1046,8 +1046,9 @@ func (c *RegionCache) GetTiKVRPCContext(bo *retry.Backoffer, id RegionVerID, rep
 // Caller may use `nonPendingStores` first, this can avoid task need to wait tiflash replica syncing from tikv.
 // But if all tiflash peers are pending(len(nonPendingStores) == 0), use `allStores` is also ok.
 func (c *RegionCache) GetAllValidTiFlashStores(id RegionVerID, currentStore *Store, labelFilter LabelFilter) ([]uint64, []uint64) {
-	if c.shared != nil {
-		return c.shared.GetAllValidTiFlashStores(id, currentStore, labelFilter)
+	cachedRegion := c.getPhysicalRegionWithRLock(id)
+	if c.shared != nil && (cachedRegion == nil || !c.regionBelongsToView(cachedRegion)) {
+		return nil, nil
 	}
 	// set the cap to 2 because usually, TiFlash table will have 2 replicas
 	allStores := make([]uint64, 0, 2)
@@ -1055,7 +1056,6 @@ func (c *RegionCache) GetAllValidTiFlashStores(id RegionVerID, currentStore *Sto
 	// make sure currentStore id is always the first in allStores
 	allStores = append(allStores, currentStore.storeID)
 	ts := time.Now().Unix()
-	cachedRegion := c.GetCachedRegionWithRLock(id)
 	if cachedRegion == nil {
 		return allStores, nonPendingStores
 	}
@@ -1098,7 +1098,7 @@ func (c *RegionCache) GetTiFlashRPCContext(bo *retry.Backoffer, id RegionVerID, 
 		return c.getTiFlashRPCContextShared(bo, id, loadBalance, labelFilter)
 	}
 
-	cachedRegion := c.GetCachedRegionWithRLock(id)
+	cachedRegion := c.getPhysicalRegionWithRLock(id)
 	if !cachedRegion.isValid() {
 		if cachedRegion == nil {
 			return nil, TiFlashRPCContextUnavailableDetail{Reason: TiFlashRPCContextUnavailableCachedRegionMissing}, nil
@@ -1874,12 +1874,8 @@ func (c *RegionCache) tryFindRegionByKey(key []byte, isEndKey bool) (r *Region) 
 
 // OnSendFailForTiFlash handles send request fail logic for tiflash.
 func (c *RegionCache) OnSendFailForTiFlash(bo *retry.Backoffer, store *Store, region RegionVerID, prev *metapb.Region, scheduleReload bool, err error, skipSwitchPeerLog bool) {
-	if c.shared != nil {
-		c.shared.OnSendFailForTiFlash(bo, store, region, prev, scheduleReload, err, skipSwitchPeerLog)
-		return
-	}
-	r := c.GetCachedRegionWithRLock(region)
-	if r == nil {
+	r := c.getPhysicalRegionWithRLock(region)
+	if r == nil || !c.regionBelongsToView(r) {
 		return
 	}
 
@@ -1940,13 +1936,9 @@ func (c *RegionCache) markRegionNeedBeRefill(s *Store, storeIdx int, rs *regionS
 
 // OnSendFail handles send request fail logic.
 func (c *RegionCache) OnSendFail(bo *retry.Backoffer, ctx *RPCContext, scheduleReload bool, err error) {
-	if c.shared != nil {
-		c.shared.OnSendFail(bo, ctx, scheduleReload, err)
-		return
-	}
 	metrics.RegionCacheCounterWithSendFail.Inc()
-	r := c.GetCachedRegionWithRLock(ctx.Region)
-	if r == nil {
+	r := c.getPhysicalRegionWithRLock(ctx.Region)
+	if r == nil || !c.regionBelongsToView(r) {
 		return
 	}
 	peersNum := len(r.meta.Peers)
@@ -2201,8 +2193,8 @@ func (c *RegionCache) InvalidateCachedRegion(id RegionVerID) {
 
 // InvalidateCachedRegionWithReason removes a cached Region with the reason why it's invalidated.
 func (c *RegionCache) InvalidateCachedRegionWithReason(id RegionVerID, reason InvalidReason) {
-	cachedRegion := c.GetCachedRegionWithRLock(id)
-	if cachedRegion == nil {
+	cachedRegion := c.getPhysicalRegionWithRLock(id)
+	if cachedRegion == nil || !c.regionBelongsToView(cachedRegion) {
 		return
 	}
 	cachedRegion.invalidate(reason)
@@ -2210,8 +2202,8 @@ func (c *RegionCache) InvalidateCachedRegionWithReason(id RegionVerID, reason In
 
 // UpdateLeader update some region cache with newer leader info.
 func (c *RegionCache) UpdateLeader(regionID RegionVerID, leader *metapb.Peer, currentPeerIdx AccessIndex) {
-	r := c.GetCachedRegionWithRLock(regionID)
-	if r == nil {
+	r := c.getPhysicalRegionWithRLock(regionID)
+	if r == nil || !c.regionBelongsToView(r) {
 		logutil.BgLogger().Debug("regionCache: cannot find region when updating leader",
 			zap.Uint64("regionID", regionID.GetID()))
 		return
@@ -2859,10 +2851,25 @@ func (c *RegionCache) handleRegionInfos(bo *retry.Backoffer, regionsInfo []*rout
 	return regions, nil
 }
 
-// GetCachedRegionWithRLock returns region with lock.
-func (c *RegionCache) GetCachedRegionWithRLock(regionID RegionVerID) (r *Region) {
+// GetCachedRegionWithRLock returns the cached region. Keyspace views return a
+// decoded snapshot, or nil if the region does not overlap the view.
+func (c *RegionCache) GetCachedRegionWithRLock(regionID RegionVerID) *Region {
+	r := c.getPhysicalRegionWithRLock(regionID)
+	if c.shared == nil || r == nil {
+		return r
+	}
+	decoded, err := c.decodeRegionForShared(r)
+	if err != nil {
+		return nil
+	}
+	return decoded
+}
+
+// getPhysicalRegionWithRLock returns the live cache entry. Views must check
+// regionBelongsToView before using it for routing or mutation.
+func (c *RegionCache) getPhysicalRegionWithRLock(regionID RegionVerID) (r *Region) {
 	if c.shared != nil {
-		return c.shared.GetCachedRegionWithRLock(regionID)
+		return c.shared.getPhysicalRegionWithRLock(regionID)
 	}
 	c.mu.RLock()
 	r = c.mu.regions[regionID]
@@ -2930,16 +2937,12 @@ func (c *RegionCache) getProxyStore(region *Region, store *Store, rs *regionStor
 
 // OnBucketVersionNotMatch removes the old buckets meta if the version is stale.
 func (c *RegionCache) OnBucketVersionNotMatch(ctx *RPCContext, version uint64, keys [][]byte) {
-	if c.shared != nil {
-		if c.codec == nil {
-			c.shared.OnBucketVersionNotMatch(ctx, version, keys)
-			return
-		}
-		c.shared.UpdateBucketsIfNeeded(ctx.Region, 0, version)
+	if c.shared != nil && c.codec != nil {
+		c.UpdateBucketsIfNeeded(ctx.Region, 0, version)
 		return
 	}
-	r := c.GetCachedRegionWithRLock(ctx.Region)
-	if r == nil {
+	r := c.getPhysicalRegionWithRLock(ctx.Region)
+	if r == nil || !c.regionBelongsToView(r) {
 		return
 	}
 
@@ -3097,13 +3100,13 @@ func (c *RegionCache) InvalidateTiFlashComputeStores() {
 // UpdateBucketsIfNeeded queries PD to update the buckets of the region in the cache if
 // the latestBucketsVer is newer than the cached one.
 func (c *RegionCache) UpdateBucketsIfNeeded(regionID RegionVerID, requestBucketsVer uint64, latestBucketsVer uint64) {
-	if c.shared != nil {
-		c.shared.UpdateBucketsIfNeeded(regionID, requestBucketsVer, latestBucketsVer)
+	r := c.getPhysicalRegionWithRLock(regionID)
+	if r == nil || !c.regionBelongsToView(r) {
 		return
 	}
-	r := c.GetCachedRegionWithRLock(regionID)
-	if r == nil {
-		return
+	if c.shared != nil {
+		// Bucket refreshes use the physical PD client and the root's in-flight map.
+		c = c.shared
 	}
 
 	buckets := r.getStore().buckets

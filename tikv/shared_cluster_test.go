@@ -35,11 +35,14 @@ import (
 	"github.com/tikv/client-go/v2/util/async"
 	pd "github.com/tikv/pd/client"
 	"github.com/tikv/pd/client/clients/gc"
+	"github.com/tikv/pd/client/constants"
 	"github.com/tikv/pd/client/pkg/caller"
+	sd "github.com/tikv/pd/client/servicediscovery"
 )
 
 type mockKeyspacePD struct {
 	pd.Client
+	discovery    sd.ServiceDiscovery
 	ksByName     map[string]*keyspacepb.KeyspaceMeta
 	gcStateCalls *atomic.Int32
 	txnSafePoint *atomic.Uint64
@@ -51,12 +54,15 @@ func (m *mockKeyspacePD) Close() {}
 func (m *mockKeyspacePD) WithCallerComponent(c caller.Component) pd.Client {
 	return &mockKeyspacePD{
 		Client:       m.Client.WithCallerComponent(c),
+		discovery:    m.discovery,
 		ksByName:     m.ksByName,
 		gcStateCalls: m.gcStateCalls,
 		txnSafePoint: m.txnSafePoint,
 		gcStateErr:   m.gcStateErr,
 	}
 }
+
+func (m *mockKeyspacePD) GetServiceDiscovery() sd.ServiceDiscovery { return m.discovery }
 
 func (m *mockKeyspacePD) LoadKeyspace(_ context.Context, name string) (*keyspacepb.KeyspaceMeta, error) {
 	if meta, ok := m.ksByName[name]; ok {
@@ -316,4 +322,66 @@ func TestSharedClusterLazyTxnSafePointDegradation(t *testing.T) {
 	var aborted *tikverr.ErrTxnAbortedByGC
 	require.ErrorAs(t, err, &aborted)
 	require.Equal(t, uint64(4000), aborted.TxnSafePoint)
+}
+
+type mockGroupDiscovery struct {
+	sd.ServiceDiscovery
+	groupID uint32
+}
+
+func (d mockGroupDiscovery) GetKeyspaceGroupID() uint32 { return d.groupID }
+
+func TestSharedClusterOracleKeyspaceGroup(t *testing.T) {
+	rpc, cluster, rawPD, err := testutils.NewMockTiKV("", nil)
+	require.NoError(t, err)
+	defer rawPD.Close()
+	defer rpc.Close()
+	mocktikv.BootstrapWithSingleStore(cluster)
+	sharedOracle := oracles.NewLocalOracle()
+	defer sharedOracle.Close()
+
+	for _, tc := range []struct {
+		name, group string
+		discovery   sd.ServiceDiscovery
+		wantErr     string
+	}{
+		{"empty", "", nil, ""},
+		{"zero", "0", nil, ""},
+		{"different", "1", nil, "shared oracle"},
+		{"malformed", "abc", nil, "abc"},
+		{"overflow", "4294967296", nil, "4294967296"},
+		{"matching discovery", "1", mockGroupDiscovery{groupID: 1}, ""},
+		{"different discovery", "", mockGroupDiscovery{groupID: 1}, "shared oracle"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ksPD := &mockKeyspacePD{
+				Client:    rawPD,
+				discovery: tc.discovery,
+				ksByName: map[string]*keyspacepb.KeyspaceMeta{
+					"foo": {
+						Name:     "foo",
+						Keyspace: &keyspacepb.KeyspaceMeta_Id{Id: 42},
+						Config:   map[string]string{constants.TSOKeyspaceGroupIDKey: tc.group},
+					},
+				},
+				gcStateCalls: new(atomic.Int32),
+				txnSafePoint: new(atomic.Uint64),
+			}
+			codecPD, err := NewCodecPDClientWithKeyspace(ModeTxn, ksPD, "foo")
+			require.NoError(t, err)
+			store, err := NewKVStore("test-foo", codecPD, NewMockSafePointKV(),
+				nonClosingClient{rpc}, WithSharedOracle(sharedOracle))
+			if store != nil {
+				defer func() { require.NoError(t, store.Close()) }()
+			}
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, constants.TSOKeyspaceGroupIDKey)
+				require.ErrorContains(t, err, tc.wantErr)
+				require.Nil(t, store)
+				return
+			}
+			require.NoError(t, err)
+			require.Same(t, sharedOracle, store.GetOracle())
+		})
+	}
 }
