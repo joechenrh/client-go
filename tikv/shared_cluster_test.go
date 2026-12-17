@@ -18,7 +18,6 @@ import (
 	"context"
 	"fmt"
 	"runtime"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -36,30 +35,34 @@ import (
 	pd "github.com/tikv/pd/client"
 	"github.com/tikv/pd/client/clients/gc"
 	"github.com/tikv/pd/client/constants"
+	pdhttp "github.com/tikv/pd/client/http"
 	"github.com/tikv/pd/client/pkg/caller"
 	sd "github.com/tikv/pd/client/servicediscovery"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 type mockKeyspacePD struct {
 	pd.Client
-	discovery    sd.ServiceDiscovery
-	ksByName     map[string]*keyspacepb.KeyspaceMeta
-	gcStateCalls *atomic.Int32
-	txnSafePoint *atomic.Uint64
-	gcStateErr   *atomic.Pointer[error]
+	discovery     sd.ServiceDiscovery
+	ksByName      map[string]*keyspacepb.KeyspaceMeta
+	gcStateCalls  *atomic.Int32
+	txnSafePoints map[uint32]*atomic.Uint64
+	closes        *atomic.Int32
+	gcStateErr    *atomic.Pointer[error]
 }
 
-func (m *mockKeyspacePD) Close() {}
+func (m *mockKeyspacePD) Close() {
+	if m.closes != nil {
+		m.closes.Add(1)
+		m.Client.Close()
+	}
+}
 
 func (m *mockKeyspacePD) WithCallerComponent(c caller.Component) pd.Client {
-	return &mockKeyspacePD{
-		Client:       m.Client.WithCallerComponent(c),
-		discovery:    m.discovery,
-		ksByName:     m.ksByName,
-		gcStateCalls: m.gcStateCalls,
-		txnSafePoint: m.txnSafePoint,
-		gcStateErr:   m.gcStateErr,
-	}
+	view := *m
+	view.Client = m.Client.WithCallerComponent(c)
+	return &view
 }
 
 func (m *mockKeyspacePD) GetServiceDiscovery() sd.ServiceDiscovery { return m.discovery }
@@ -71,10 +74,10 @@ func (m *mockKeyspacePD) LoadKeyspace(_ context.Context, name string) (*keyspace
 	return nil, fmt.Errorf("keyspace %s not found", name)
 }
 
-func (m *mockKeyspacePD) GetGCStatesClient(_ uint32) gc.GCStatesClient {
+func (m *mockKeyspacePD) GetGCStatesClient(keyspaceID uint32) gc.GCStatesClient {
 	return &mockGCStatesClient{
 		calls:        m.gcStateCalls,
-		txnSafePoint: m.txnSafePoint,
+		txnSafePoint: m.txnSafePoints[keyspaceID],
 		gcStateErr:   m.gcStateErr,
 	}
 }
@@ -154,10 +157,10 @@ func TestSharedClusterZeroGoroutinesPerKeyspace(t *testing.T) {
 	for i := 0; i < numKeyspaces; i++ {
 		name := fmt.Sprintf("ks_%d", i)
 		ksPD := &mockKeyspacePD{
-			Client:       rawPD,
-			ksByName:     ksByName,
-			gcStateCalls: &gcCalls,
-			txnSafePoint: &txnSP,
+			Client:        rawPD,
+			ksByName:      ksByName,
+			gcStateCalls:  &gcCalls,
+			txnSafePoints: map[uint32]*atomic.Uint64{uint32(100 + i): &txnSP},
 		}
 		codecPD, err := NewCodecPDClientWithKeyspace(ModeTxn, ksPD, name)
 		require.NoError(t, err)
@@ -204,16 +207,16 @@ func TestSharedClusterZeroGoroutinesPerKeyspace(t *testing.T) {
 	// Force store[0]'s cached txnSafePoint to appear stale (> pollTxnSafePointInterval).
 	stores[0].UpdateTxnSafePointCache(1000, time.Now().Add(-(pollTxnSafePointInterval + time.Second)))
 
-	var wg sync.WaitGroup
-	for i := 0; i < 16; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			require.NoError(t, stores[0].CheckVisibility(6000))
-		}()
+	start := make(chan struct{})
+	results := make(chan error, 16)
+	for range cap(results) {
+		go func() { <-start; results <- stores[0].CheckVisibility(6000) }()
 	}
-	wg.Wait()
-	require.Greater(t, gcCalls.Load(), initialCalls, "stale lazy CheckVisibility must refresh txnSafePoint")
+	close(start)
+	for range cap(results) {
+		require.NoError(t, <-results)
+	}
+	require.Equal(t, initialCalls+1, gcCalls.Load())
 
 	err = stores[0].CheckVisibility(4000)
 	var gcErr *tikverr.ErrTxnAbortedByGC
@@ -270,11 +273,11 @@ func TestSharedClusterLazyTxnSafePointDegradation(t *testing.T) {
 		},
 	}
 	ksPD := &mockKeyspacePD{
-		Client:       rawPD,
-		ksByName:     ksByName,
-		gcStateCalls: &gcCalls,
-		txnSafePoint: &txnSP,
-		gcStateErr:   &gcErr,
+		Client:        rawPD,
+		ksByName:      ksByName,
+		gcStateCalls:  &gcCalls,
+		txnSafePoints: map[uint32]*atomic.Uint64{501: &txnSP},
+		gcStateErr:    &gcErr,
 	}
 	codecPD, err := NewCodecPDClientWithKeyspace(ModeTxn, ksPD, "ks_lazy")
 	require.NoError(t, err)
@@ -364,8 +367,8 @@ func TestSharedClusterOracleKeyspaceGroup(t *testing.T) {
 						Config:   map[string]string{constants.TSOKeyspaceGroupIDKey: tc.group},
 					},
 				},
-				gcStateCalls: new(atomic.Int32),
-				txnSafePoint: new(atomic.Uint64),
+				gcStateCalls:  new(atomic.Int32),
+				txnSafePoints: map[uint32]*atomic.Uint64{42: {}},
 			}
 			codecPD, err := NewCodecPDClientWithKeyspace(ModeTxn, ksPD, "foo")
 			require.NoError(t, err)
@@ -384,4 +387,115 @@ func TestSharedClusterOracleKeyspaceGroup(t *testing.T) {
 			require.Same(t, sharedOracle, store.GetOracle())
 		})
 	}
+}
+
+type countedRPCClient struct {
+	Client
+	closes atomic.Int32
+}
+
+func (c *countedRPCClient) Close() error {
+	c.closes.Add(1)
+	return c.Client.Close()
+}
+
+type countedHTTPClient struct {
+	pdhttp.Client
+	closes atomic.Int32
+}
+
+func (c *countedHTTPClient) Close() { c.closes.Add(1) }
+
+func (c *countedHTTPClient) GetMinResolvedTSByStoresIDs(context.Context, []uint64) (uint64, map[uint64]uint64, error) {
+	return 1, nil, nil
+}
+
+func TestSharedClusterKeyspaceStores(t *testing.T) {
+	rpc, cluster, raw, err := testutils.NewMockTiKV("", nil)
+	require.NoError(t, err)
+	mocktikv.BootstrapWithSingleStore(cluster)
+	p := &mockKeyspacePD{
+		Client:        raw,
+		closes:        new(atomic.Int32),
+		gcStateCalls:  new(atomic.Int32),
+		gcStateErr:    new(atomic.Pointer[error]),
+		txnSafePoints: map[uint32]*atomic.Uint64{101: {}, 202: {}},
+		ksByName: map[string]*keyspacepb.KeyspaceMeta{
+			"a": {Name: "a", Keyspace: &keyspacepb.KeyspaceMeta_Id{Id: 101}, State: keyspacepb.KeyspaceState_ENABLED},
+			"b": {Name: "b", Keyspace: &keyspacepb.KeyspaceMeta_Id{Id: 202}, State: keyspacepb.KeyspaceState_ENABLED},
+		},
+	}
+	p.txnSafePoints[101].Store(1000)
+	p.txnSafePoints[202].Store(5000)
+	r := &countedRPCClient{Client: rpc}
+	h := &countedHTTPClient{}
+	sc, err := NewSharedCluster(p, h, r, defaultOracleUpdateInterval, WithMaxCachedRegions(16))
+	require.NoError(t, err)
+	defer sc.Close()
+	require.Same(t, h, sc.PDHTTPClient())
+	open := func(name string) (*KVStore, error) {
+		codec, err := NewCodecPDClientWithKeyspace(ModeTxn, sc.PDClient(), name)
+		require.NoError(t, err)
+		return sc.OpenKeyspaceStore(name, codec, sc.RPCClient())
+	}
+	a, err := open("a")
+	require.NoError(t, err)
+	b, err := open("b")
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		store *KVStore
+		point uint64
+	}{{a, 1000}, {b, 5000}} {
+		for _, ts := range []uint64{900, 3000, 6000} {
+			err := tc.store.CheckVisibility(ts)
+			if ts < tc.point {
+				var aborted *tikverr.ErrTxnAbortedByGC
+				require.ErrorAs(t, err, &aborted)
+				require.Equal(t, tc.point, aborted.TxnSafePoint)
+			} else {
+				require.NoError(t, err)
+			}
+		}
+	}
+	require.NoError(t, a.Close())
+	require.Zero(t, p.closes.Load())
+	require.Zero(t, r.closes.Load())
+	require.Zero(t, h.closes.Load())
+	require.False(t, sc.RegionCache().IsBackgroundRunnerClosed())
+	require.NoError(t, sc.SafeTS().ctx.Err())
+	require.Same(t, sc.SafeTS(), b.sharedSafeTS)
+	require.Same(t, sc.Oracle(), b.GetOracle())
+	_, err = b.CurrentTimestamp(oracle.GlobalTxnScope)
+	require.NoError(t, err)
+	_, err = b.GetRegionCache().LocateKey(retry.NewBackofferWithVars(t.Context(), 5000, nil), []byte("k"))
+	require.NoError(t, err)
+	require.NoError(t, b.Close())
+
+	unavailable := status.Error(codes.Unimplemented, "unsupported")
+	p.gcStateErr.Store(&unavailable)
+	_, err = open("a")
+	require.ErrorContains(t, err, "PD GetGCState API is unavailable and no etcd endpoints are configured")
+	require.NoError(t, sc.Close())
+	require.NoError(t, sc.Close())
+	require.ErrorIs(t, sc.SafeTS().ctx.Err(), context.Canceled)
+	require.True(t, sc.RegionCache().IsBackgroundRunnerClosed())
+	require.Equal(t, int32(1), p.closes.Load())
+	require.Equal(t, int32(1), r.closes.Load())
+	require.Equal(t, int32(1), h.closes.Load())
+	_, err = sc.OpenKeyspaceStore("closed", nil, nil)
+	require.ErrorContains(t, err, "shared cluster is closed")
+}
+
+func TestSharedClusterConstructionFailure(t *testing.T) {
+	rpc, _, raw, err := testutils.NewMockTiKV("", nil)
+	require.NoError(t, err)
+	p := &mockKeyspacePD{Client: raw, closes: new(atomic.Int32)}
+	r := &countedRPCClient{Client: rpc}
+	h := &countedHTTPClient{}
+	sc, err := NewSharedCluster(p, h, r, 0)
+	require.Error(t, err)
+	require.Nil(t, sc)
+	require.Equal(t, int32(1), p.closes.Load())
+	require.Equal(t, int32(1), r.closes.Load())
+	require.Equal(t, int32(1), h.closes.Load())
 }

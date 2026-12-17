@@ -530,13 +530,15 @@ func (r *Region) isValid() bool {
 
 type regionIndexMu struct {
 	sync.RWMutex
-	regions        map[RegionVerID]*Region // cached regions are organized as regionVerID to region ref mapping
-	latestVersions map[uint64]RegionVerID  // cache the map from regionID to its latest RegionVerID
-	sorted         *SortedRegions          // cache regions are organized as sorted key to region ref mapping
+	maxCachedRegions int
+	evictionCursor   []byte
+	regions          map[RegionVerID]*Region // cached regions are organized as regionVerID to region ref mapping
+	latestVersions   map[uint64]RegionVerID  // cache the map from regionID to its latest RegionVerID
+	sorted           *SortedRegions          // cache regions are organized as sorted key to region ref mapping
 }
 
-func newRegionIndexMu(rs []*Region) *regionIndexMu {
-	r := &regionIndexMu{}
+func newRegionIndexMu(rs []*Region, limit int) *regionIndexMu {
+	r := &regionIndexMu{maxCachedRegions: limit}
 	r.regions = make(map[RegionVerID]*Region)
 	r.latestVersions = make(map[uint64]RegionVerID)
 	r.sorted = NewSortedRegions(btreeDegree)
@@ -547,12 +549,13 @@ func newRegionIndexMu(rs []*Region) *regionIndexMu {
 }
 
 func (mu *regionIndexMu) refresh(r []*Region) {
-	newMu := newRegionIndexMu(r)
+	newMu := newRegionIndexMu(r, mu.maxCachedRegions)
 	mu.Lock()
 	defer mu.Unlock()
 	mu.regions = newMu.regions
 	mu.latestVersions = newMu.latestVersions
 	mu.sorted = newMu.sorted
+	mu.evictionCursor = newMu.evictionCursor
 }
 
 // repeat wraps a `func()` as a schedulable fuction for `bgRunner`.
@@ -703,11 +706,17 @@ type RegionCache struct {
 }
 
 type regionCacheOptions struct {
+	maxCachedRegions              int
 	noHealthTick                  bool
 	requestHealthFeedbackCallback func(ctx context.Context, addr string) error
 }
 
 type RegionCacheOpt func(*regionCacheOptions)
+
+// WithMaxCachedRegions limits the region index size. Zero leaves it unlimited.
+func WithMaxCachedRegions(limit int) RegionCacheOpt {
+	return func(o *regionCacheOptions) { o.maxCachedRegions = limit }
+}
 
 func RegionCacheNoHealthTick(o *regionCacheOptions) {
 	o.noHealthTick = true
@@ -746,14 +755,13 @@ func NewRegionCache(pdClient pd.Client, opt ...RegionCacheOpt) *RegionCache {
 		logutil.BgLogger().Error("cluster id is not set properly")
 	}
 
+	c.mu = *newRegionIndexMu(nil, options.maxCachedRegions)
 	if config.GetGlobalConfig().EnablePreload {
 		logutil.BgLogger().Info("preload region index start")
 		if err := c.refreshRegionIndex(retry.NewBackofferWithVars(c.bg.ctx, 20000, nil)); err != nil {
 			logutil.BgLogger().Error("refresh region index failed", zap.Error(err))
 		}
 		logutil.BgLogger().Info("preload region index finish")
-	} else {
-		c.mu = *newRegionIndexMu(nil)
 	}
 
 	var (
@@ -797,7 +805,7 @@ func NewTestRegionCache() *RegionCache {
 	c := &RegionCache{}
 	c.codec = apicodec.NewCodecV1(apicodec.ModeTxn)
 	c.bg = newBackgroundRunner(context.Background())
-	c.mu = *newRegionIndexMu(nil)
+	c.mu = *newRegionIndexMu(nil, 0)
 	return c
 }
 
@@ -2306,7 +2314,41 @@ func (mu *regionIndexMu) insertRegionToCache(cachedRegion *Region, invalidateOld
 	// update related vars.
 	mu.regions[newVer] = cachedRegion
 	mu.latestVersions[newVer.id] = newVer
+	if mu.maxCachedRegions > 0 && mu.sorted.b.Len() > mu.maxCachedRegions {
+		mu.evictRegion(cachedRegion)
+	}
 	return true
+}
+
+// Each insertion adds at most one entry. Bound the search for an expired
+// victim to keep the write lock short even when the whole cache is live.
+func (mu *regionIndexMu) evictRegion(inserted *Region) {
+	tree := mu.sorted.b
+	remaining := min(16, tree.Len()-1)
+	now := time.Now().Unix()
+	var victim *btreeItem
+	visit := func(item *btreeItem) bool {
+		if item.cachedRegion == inserted {
+			return true
+		}
+		if item.cachedRegion.isCacheTTLExpired(now) {
+			victim = item
+			remaining = 0
+			return false
+		}
+		if victim == nil {
+			victim = item
+		}
+		remaining--
+		return remaining > 0
+	}
+	tree.AscendGreaterOrEqual(newBtreeSearchItem(mu.evictionCursor), visit)
+	if remaining > 0 {
+		tree.Ascend(visit)
+	}
+	mu.evictionCursor = victim.key
+	tree.Delete(victim)
+	mu.removeVersionFromCache(victim.cachedRegion.VerID(), victim.cachedRegion.GetID())
 }
 
 // searchCachedRegionByKey finds the region from cache by key.
@@ -3154,15 +3196,10 @@ const cleanStoreMetricsInterval = time.Minute
 // gcScanItemHook is only used for testing
 var gcScanItemHook = new(atomic.Pointer[func(*btreeItem)])
 
-// The returned function is expected to run in a background goroutine.
-// It keeps iterating over the whole region cache, searching for stale region
-// info. It runs at cleanCacheInterval and checks only cleanRegionNumPerRound
-// regions. In this way, the impact of this background goroutine should be
-// negligible.
+// gcRoundFunc targets one sweep per TTL, bounding each round's read lock.
 func (c *RegionCache) gcRoundFunc(limit int) func(context.Context, time.Time) bool {
-	if limit < 1 {
-		limit = 1
-	}
+	const maxScan = 4096
+	limit = min(maxScan, max(1, limit))
 	beginning := newBtreeSearchItem([]byte(""))
 	cursor := beginning
 	expiredItems := make([]*btreeItem, limit)
@@ -3173,18 +3210,20 @@ func (c *RegionCache) gcRoundFunc(limit int) func(context.Context, time.Time) bo
 		needCheckRegions = needCheckRegions[:0]
 		hasMore, count, ts := false, 0, t.Unix()
 		onScanItem := gcScanItemHook.Load()
+		var scanned []*btreeItem
 
 		// Only RLock when checking TTL to avoid blocking other readers
 		c.mu.RLock()
+		effectiveLimit := min(maxScan, max(limit, int(int64(len(c.mu.regions))/max(1, regionCacheTTLSec))))
 		c.mu.sorted.b.AscendGreaterOrEqual(cursor, func(item *btreeItem) bool {
 			count++
-			if count > limit {
+			if count > effectiveLimit {
 				cursor = item
 				hasMore = true
 				return false
 			}
 			if onScanItem != nil {
-				(*onScanItem)(item)
+				scanned = append(scanned, item)
 			}
 			if item.cachedRegion.isCacheTTLExpired(ts) {
 				expiredItems = append(expiredItems, item)
@@ -3195,6 +3234,10 @@ func (c *RegionCache) gcRoundFunc(limit int) func(context.Context, time.Time) bo
 		})
 		c.mu.RUnlock()
 
+		for _, item := range scanned {
+			(*onScanItem)(item)
+		}
+
 		// Reach the end of the region cache, start from the beginning
 		if !hasMore {
 			cursor = beginning
@@ -3204,8 +3247,10 @@ func (c *RegionCache) gcRoundFunc(limit int) func(context.Context, time.Time) bo
 		if len(expiredItems) > 0 {
 			c.mu.Lock()
 			for _, item := range expiredItems {
-				c.mu.sorted.b.Delete(item)
-				c.mu.removeVersionFromCache(item.cachedRegion.VerID(), item.cachedRegion.GetID())
+				if cur, ok := c.mu.sorted.b.Get(item); ok && cur == item && item.cachedRegion.isCacheTTLExpired(ts) {
+					c.mu.sorted.b.Delete(item)
+					c.mu.removeVersionFromCache(item.cachedRegion.VerID(), item.cachedRegion.GetID())
+				}
 			}
 			c.mu.Unlock()
 		}

@@ -16,9 +16,11 @@ package locate
 
 import (
 	"context"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/pingcap/kvproto/pkg/keyspacepb"
 	"github.com/pingcap/kvproto/pkg/metapb"
@@ -467,4 +469,88 @@ func TestSharedRegionCacheForeignBucketRefresh(t *testing.T) {
 	view.OnBucketVersionNotMatch(&RPCContext{Region: r.VerID()}, 1, nil)
 	root.Close() // Wait for any scheduled refresh to finish.
 	require.Zero(t, calls.Load())
+}
+
+func TestSharedRegionCacheGCRevalidation(t *testing.T) {
+	for _, name := range []string{"replace", "renew"} {
+		t.Run(name, func(t *testing.T) {
+			replace := name == "replace"
+			c := NewTestRegionCache()
+			defer c.Close()
+			now := time.Now()
+			old := &Region{meta: &metapb.Region{Id: 1, RegionEpoch: &metapb.RegionEpoch{Version: 1}}, ttl: now.Unix() - 1}
+			old.setStore(&regionStore{})
+			require.True(t, c.insertRegionToCache(old, false, false))
+			fresh := old
+			hook := func(item *btreeItem) {
+				if item.cachedRegion != old {
+					return
+				}
+				c.mu.Lock()
+				defer c.mu.Unlock()
+				if replace {
+					fresh = &Region{meta: &metapb.Region{Id: 2, RegionEpoch: &metapb.RegionEpoch{Version: 2}}, ttl: now.Unix() + 60}
+					fresh.setStore(&regionStore{})
+					require.True(t, c.insertRegionToCache(fresh, false, false))
+				} else {
+					atomic.StoreInt64(&old.ttl, now.Unix()+60)
+				}
+			}
+			previous := gcScanItemHook.Swap(&hook)
+			defer gcScanItemHook.Store(previous)
+			c.gcRoundFunc(1)(t.Context(), now)
+			if replace {
+				require.NotContains(t, c.mu.regions, old.VerID())
+			}
+			require.Same(t, fresh, c.mu.regions[fresh.VerID()])
+			require.Same(t, fresh, c.mu.sorted.SearchByKey(nil, false))
+		})
+	}
+}
+
+func TestSharedRegionCacheCapacity(t *testing.T) {
+	mvcc := mocktikv.MustNewMVCCStore()
+	defer mvcc.Close()
+	cluster := mocktikv.NewCluster(mvcc)
+	_, _, id := mocktikv.BootstrapWithSingleStore(cluster)
+	for i := 1; i < 64; i++ {
+		next, peer := cluster.AllocID(), cluster.AllocID()
+		cluster.SplitRaw(id, next, []byte{byte(i)}, []uint64{peer}, peer)
+		id = next
+	}
+	raw := mocktikv.NewPDClient(cluster)
+	defer raw.Close()
+	c := NewSharedRegionCache(raw, WithMaxCachedRegions(16))
+	defer c.Close()
+	bo := retry.NewBackofferWithVars(context.Background(), 5000, nil)
+	for i := range 128 {
+		key := []byte{byte(i % 64)}
+		loc, err := c.LocateKey(bo, key)
+		require.NoError(t, err)
+		require.True(t, loc.Contains(key))
+		func() {
+			c.mu.RLock()
+			defer c.mu.RUnlock()
+			require.Equal(t, min(i+1, 16), c.mu.sorted.b.Len())
+			require.Len(t, c.mu.regions, c.mu.sorted.b.Len())
+			require.Len(t, c.mu.latestVersions, c.mu.sorted.b.Len())
+			require.Same(t, c.mu.regions[loc.Region], c.mu.sorted.SearchByKey(key, false))
+			require.NotNil(t, c.mu.regions[loc.Region])
+		}()
+	}
+}
+
+func TestSharedRegionCacheAdaptiveGC(t *testing.T) {
+	c := NewTestRegionCache()
+	defer c.Close()
+	count := 2 * int(regionCacheTTLSec)
+	for i := range count {
+		r := &Region{meta: &metapb.Region{
+			Id: uint64(i + 1), StartKey: fmt.Appendf(nil, "%08d", i), EndKey: fmt.Appendf(nil, "%08d", i+1),
+		}}
+		require.True(t, c.insertRegionToCache(r, false, false))
+	}
+	c.gcRoundFunc(1)(t.Context(), time.Now())
+	require.Len(t, c.mu.regions, count-2)
+	require.Equal(t, count-2, c.mu.sorted.b.Len())
 }

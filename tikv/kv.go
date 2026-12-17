@@ -202,6 +202,7 @@ type KVStore struct {
 	refreshTasks sync.Map
 
 	preInit                  kvStorePreInitOptions
+	sharedPDClient           bool
 	sharedOracle             bool
 	sharedPDHTTPClient       bool
 	sharedSafeTS             *SharedSafeTSCache
@@ -228,6 +229,9 @@ func (s *KVStore) UpdateTxnSafePointCache(txnSafePoint uint64, now time.Time) {
 }
 
 func (s *KVStore) loadTxnSafePointInCompatibleMode(ctx context.Context) (uint64, error) {
+	if len(s.compatibleTxnSafePointLoader.endpoints) == 0 {
+		return 0, errors.New("PD GetGCState API is unavailable and no etcd endpoints are configured for compatible fallback")
+	}
 	res, err := s.compatibleTxnSafePointLoader.loadTxnSafePoint(ctx)
 	if err != nil {
 		logutil.BgLogger().Error("failed to load current txn safe point from PD in compatible mode", zap.Error(err))
@@ -272,6 +276,12 @@ func (s *KVStore) CheckVisibility(startTS uint64) error {
 		lastFail := s.lastLazyRefreshFailNano.Load()
 		if lastFail == 0 || time.Since(time.Unix(0, lastFail)) >= pollTxnSafePointQuickRepeatInterval {
 			_, _, _ = s.txnSafePointRefreshGroup.Do("refresh", func() (any, error) {
+				s.gcStateCacheMu.RLock()
+				fresh := time.Since(s.gcStateCacheMu.lastCacheTime) <= pollTxnSafePointInterval
+				s.gcStateCacheMu.RUnlock()
+				if fresh {
+					return nil, nil
+				}
 				ctx, cancel := context.WithTimeout(s.ctx, 5*time.Second)
 				defer cancel()
 				txnSafePoint, err := s.loadTxnSafePoint(ctx)
@@ -646,8 +656,11 @@ func (s *KVStore) Close() error {
 	// to access PD/TiKV and encounter "grpc: the client connection is closing".
 	s.regionCache.Close()
 
-	if err := s.GetTiKVClient().Close(); err != nil {
-		return err
+	// SharedCluster lends both keyspace clients to the store.
+	if !s.sharedPDClient {
+		if err := s.GetTiKVClient().Close(); err != nil {
+			return err
+		}
 	}
 
 	if s.pdHttpClient != nil && !s.sharedPDHTTPClient {
@@ -656,7 +669,9 @@ func (s *KVStore) Close() error {
 	if _, err := util.EvalFailpoint("checkRegionCacheClosedBeforePDClose"); err == nil && !s.regionCache.IsBackgroundRunnerClosed() {
 		panic("region cache is not closed before closing pd client")
 	}
-	s.pdClient.Close()
+	if !s.sharedPDClient {
+		s.pdClient.Close()
+	}
 
 	if err := s.kv.Close(); err != nil {
 		return err

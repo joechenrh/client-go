@@ -16,9 +16,11 @@ package tikv
 
 import (
 	"context"
+	"errors"
 	"math"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/pingcap/kvproto/pkg/kvrpcpb"
@@ -27,6 +29,7 @@ import (
 	"github.com/tikv/client-go/v2/internal/logutil"
 	"github.com/tikv/client-go/v2/metrics"
 	"github.com/tikv/client-go/v2/oracle"
+	"github.com/tikv/client-go/v2/oracle/oracles"
 	"github.com/tikv/client-go/v2/tikvrpc"
 	"github.com/tikv/client-go/v2/util"
 	pd "github.com/tikv/pd/client"
@@ -34,11 +37,109 @@ import (
 	"go.uber.org/zap"
 )
 
+// SharedCluster owns the resources shared by keyspace stores.
+// Close all stores before closing the cluster.
+type SharedCluster struct {
+	pdClient     pd.Client
+	pdHTTPClient pdhttp.Client
+	rpcClient    Client
+	regionCache  *RegionCache
+	oracle       oracle.Oracle
+	safeTS       *SharedSafeTSCache
+	closed       atomic.Bool
+}
+
+// NewSharedCluster takes ownership of the supplied clients, including on failure.
+func NewSharedCluster(
+	pdClient pd.Client,
+	pdHTTPClient pdhttp.Client,
+	rpcClient Client,
+	oracleUpdateInterval time.Duration,
+	regionCacheOpts ...locate.RegionCacheOpt,
+) (*SharedCluster, error) {
+	sc := &SharedCluster{pdClient: pdClient, pdHTTPClient: pdHTTPClient, rpcClient: rpcClient}
+	sc.regionCache = NewSharedRegionCache(pdClient, rpcClient, regionCacheOpts...)
+	o, err := oracles.NewPdOracle(pdClient, &oracles.PDOracleOptions{UpdateInterval: oracleUpdateInterval})
+	if err != nil {
+		_ = sc.Close()
+		return nil, err
+	}
+	sc.oracle = o
+	sc.safeTS = NewSharedSafeTSCache(pdClient, pdHTTPClient, rpcClient, sc.regionCache)
+	return sc, nil
+}
+
+// RegionCache returns the shared physical region cache.
+func (sc *SharedCluster) RegionCache() *RegionCache { return sc.regionCache }
+
+// Oracle returns the shared timestamp oracle.
+func (sc *SharedCluster) Oracle() oracle.Oracle { return sc.oracle }
+
+// SafeTS returns the shared safe timestamp cache.
+func (sc *SharedCluster) SafeTS() *SharedSafeTSCache { return sc.safeTS }
+
+// PDClient returns the underlying PD client.
+func (sc *SharedCluster) PDClient() pd.Client { return sc.pdClient }
+
+// PDHTTPClient returns the optional PD HTTP client.
+func (sc *SharedCluster) PDHTTPClient() pdhttp.Client { return sc.pdHTTPClient }
+
+// RPCClient returns the underlying TiKV client.
+func (sc *SharedCluster) RPCClient() Client { return sc.rpcClient }
+
+// OpenKeyspaceStore borrows keyspace-specific views of the cluster's PD and
+// RPC clients. The store closes neither client.
+func (sc *SharedCluster) OpenKeyspaceStore(
+	uuid string, pdClient *CodecPDClient, tikvClient Client, opts ...Option,
+) (*KVStore, error) {
+	if sc.closed.Load() {
+		return nil, errors.New("shared cluster is closed")
+	}
+	opts = append(opts,
+		WithSharedRegionCache(sc.regionCache),
+		WithSharedOracle(sc.oracle),
+		WithSharedSafeTS(sc.safeTS),
+		WithSharedPDHTTPClient(sc.pdHTTPClient),
+		WithLazyTxnSafePoint(),
+		withSharedPDClient(),
+	)
+	return NewKVStore(uuid, pdClient, NewMockSafePointKV(), tikvClient, opts...)
+}
+
+func withSharedPDClient() Option {
+	return func(s *KVStore) { s.sharedPDClient = true }
+}
+
+// Close stops background work before releasing the cluster's clients.
+func (sc *SharedCluster) Close() error {
+	if sc.closed.Swap(true) {
+		return nil
+	}
+	sc.safeTS.Close()
+	if sc.oracle != nil {
+		sc.oracle.Close()
+	}
+	sc.regionCache.Close()
+	if sc.pdHTTPClient != nil {
+		sc.pdHTTPClient.Close()
+	}
+	var err error
+	if sc.rpcClient != nil {
+		err = sc.rpcClient.Close()
+	}
+	sc.pdClient.Close()
+	return err
+}
+
+// WithMaxCachedRegions limits the shared region cache. Zero leaves it unlimited.
+func WithMaxCachedRegions(limit int) locate.RegionCacheOpt {
+	return locate.WithMaxCachedRegions(limit)
+}
+
 // NewSharedRegionCache creates a cluster-wide RegionCache storing raw physical
 // region keys and attaches its single ClientEventListener to rpcClient.
 // Co-hosted keyspace KVStores attach zero-goroutine views via WithSharedRegionCache.
-func NewSharedRegionCache(rawPDClient pd.Client, rpcClient Client) *RegionCache {
-	var opts []locate.RegionCacheOpt
+func NewSharedRegionCache(rawPDClient pd.Client, rpcClient Client, opts ...locate.RegionCacheOpt) *RegionCache {
 	if rpcClient != nil {
 		opts = append(opts, locate.WithRequestHealthFeedbackCallback(func(ctx context.Context, addr string) error {
 			return requestHealthFeedbackFromKVClient(ctx, addr, rpcClient)
