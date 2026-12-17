@@ -125,10 +125,10 @@ func TestSharedClusterZeroGoroutinesPerKeyspace(t *testing.T) {
 	require.NoError(t, err)
 	defer sharedOracle.Close()
 
-	sharedRC := NewSharedRegionCache(rawPD, rpcCli)
+	sharedRC := newSharedRegionCache(rawPD, rpcCli)
 	defer sharedRC.Close()
 
-	sharedSafeTS := NewSharedSafeTSCache(rawPD, nil, rpcCli, sharedRC)
+	sharedSafeTS := newSharedSafeTSCache(rawPD, nil, rpcCli, sharedRC)
 	defer sharedSafeTS.Close()
 
 	sharedSafeTS.setMinSafeTS(oracle.GlobalTxnScope, 123456)
@@ -170,10 +170,10 @@ func TestSharedClusterZeroGoroutinesPerKeyspace(t *testing.T) {
 			codecPD,
 			NewMockSafePointKV(),
 			nonClosingClient{Client: rpcCli},
-			WithSharedRegionCache(sharedRC),
-			WithSharedOracle(sharedOracle),
-			WithSharedSafeTS(sharedSafeTS),
-			WithLazyTxnSafePoint(),
+			withSharedRegionCache(sharedRC),
+			withSharedOracle(sharedOracle),
+			withSharedSafeTS(sharedSafeTS),
+			withLazyTxnSafePoint(),
 		)
 		require.NoError(t, err)
 		stores = append(stores, s)
@@ -255,9 +255,9 @@ func TestSharedClusterLazyTxnSafePointDegradation(t *testing.T) {
 	require.NoError(t, err)
 	defer sharedOracle.Close()
 
-	sharedRC := NewSharedRegionCache(rawPD, rpcCli)
+	sharedRC := newSharedRegionCache(rawPD, rpcCli)
 	defer sharedRC.Close()
-	sharedSafeTS := NewSharedSafeTSCache(rawPD, nil, rpcCli, sharedRC)
+	sharedSafeTS := newSharedSafeTSCache(rawPD, nil, rpcCli, sharedRC)
 	defer sharedSafeTS.Close()
 
 	var gcCalls atomic.Int32
@@ -287,10 +287,10 @@ func TestSharedClusterLazyTxnSafePointDegradation(t *testing.T) {
 		codecPD,
 		NewMockSafePointKV(),
 		nonClosingClient{Client: rpcCli},
-		WithSharedRegionCache(sharedRC),
-		WithSharedOracle(sharedOracle),
-		WithSharedSafeTS(sharedSafeTS),
-		WithLazyTxnSafePoint(),
+		withSharedRegionCache(sharedRC),
+		withSharedOracle(sharedOracle),
+		withSharedSafeTS(sharedSafeTS),
+		withLazyTxnSafePoint(),
 	)
 	require.NoError(t, err)
 	defer func() { require.NoError(t, s.Close()) }()
@@ -373,7 +373,7 @@ func TestSharedClusterOracleKeyspaceGroup(t *testing.T) {
 			codecPD, err := NewCodecPDClientWithKeyspace(ModeTxn, ksPD, "foo")
 			require.NoError(t, err)
 			store, err := NewKVStore("test-foo", codecPD, NewMockSafePointKV(),
-				nonClosingClient{rpc}, WithSharedOracle(sharedOracle))
+				nonClosingClient{rpc}, withSharedOracle(sharedOracle))
 			if store != nil {
 				defer func() { require.NoError(t, store.Close()) }()
 			}

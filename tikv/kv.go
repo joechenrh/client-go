@@ -202,7 +202,7 @@ type KVStore struct {
 	refreshTasks sync.Map
 
 	preInit                  kvStorePreInitOptions
-	sharedPDClient           bool
+	borrowedClients          bool
 	sharedOracle             bool
 	sharedPDHTTPClient       bool
 	sharedSafeTS             *SharedSafeTSCache
@@ -657,7 +657,7 @@ func (s *KVStore) Close() error {
 	s.regionCache.Close()
 
 	// SharedCluster lends both keyspace clients to the store.
-	if !s.sharedPDClient {
+	if !s.borrowedClients {
 		if err := s.GetTiKVClient().Close(); err != nil {
 			return err
 		}
@@ -669,7 +669,7 @@ func (s *KVStore) Close() error {
 	if _, err := util.EvalFailpoint("checkRegionCacheClosedBeforePDClose"); err == nil && !s.regionCache.IsBackgroundRunnerClosed() {
 		panic("region cache is not closed before closing pd client")
 	}
-	if !s.sharedPDClient {
+	if !s.borrowedClients {
 		s.pdClient.Close()
 	}
 
