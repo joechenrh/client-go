@@ -686,10 +686,11 @@ func (r *bgRunner) scheduleWithTrigger(f func(context.Context, time.Time) bool, 
 // All public methods of this struct should be thread-safe, unless explicitly pointed out or the method is for testing
 // purposes only.
 type RegionCache struct {
-	shared           *RegionCache
-	pdClient         pd.Client
-	codec            apicodec.Codec
-	enableForwarding bool
+	shared             *RegionCache
+	viewStart, viewEnd []byte
+	pdClient           pd.Client
+	codec              apicodec.Codec
+	enableForwarding   bool
 
 	requestHealthFeedbackCallback func(ctx context.Context, addr string) error
 
@@ -963,11 +964,17 @@ func (c *RegionCache) GetTiKVRPCContext(bo *retry.Backoffer, id RegionVerID, rep
 	if c.shared != nil {
 		return c.getTiKVRPCContextShared(bo, id, replicaRead, followerStoreSeed, opts...)
 	}
-	cachedRegion := c.getPhysicalRegionWithRLock(id)
+	return c.tiKVRPCContextForRegion(bo, c.getPhysicalRegionWithRLock(id), replicaRead, followerStoreSeed, opts...)
+}
+
+func (c *RegionCache) tiKVRPCContextForRegion(bo *retry.Backoffer, cachedRegion *Region,
+	replicaRead kv.ReplicaReadType, followerStoreSeed uint32, opts ...StoreSelectorOption,
+) (*RPCContext, error) {
 	if !cachedRegion.isValid() {
 		return nil, nil
 	}
 
+	id := cachedRegion.VerID()
 	regionStore := cachedRegion.getStore()
 	var (
 		store     *Store
@@ -2320,24 +2327,25 @@ func (mu *regionIndexMu) insertRegionToCache(cachedRegion *Region, invalidateOld
 	return true
 }
 
-// Each insertion adds at most one entry. Bound the search for an expired
-// victim to keep the write lock short even when the whole cache is live.
+// Bound sampling under the write lock. Renewed TTLs favor recently accessed regions.
 func (mu *regionIndexMu) evictRegion(inserted *Region) {
 	tree := mu.sorted.b
 	remaining := min(16, tree.Len()-1)
 	now := time.Now().Unix()
 	var victim *btreeItem
+	var minTTL int64
 	visit := func(item *btreeItem) bool {
 		if item.cachedRegion == inserted {
 			return true
 		}
-		if item.cachedRegion.isCacheTTLExpired(now) {
-			victim = item
+		mu.evictionCursor = item.key
+		ttl := atomic.LoadInt64(&item.cachedRegion.ttl)
+		if victim == nil || ttl < minTTL {
+			victim, minTTL = item, ttl
+		}
+		if ttl < now {
 			remaining = 0
 			return false
-		}
-		if victim == nil {
-			victim = item
 		}
 		remaining--
 		return remaining > 0
@@ -2346,7 +2354,6 @@ func (mu *regionIndexMu) evictRegion(inserted *Region) {
 	if remaining > 0 {
 		tree.Ascend(visit)
 	}
-	mu.evictionCursor = victim.key
 	tree.Delete(victim)
 	mu.removeVersionFromCache(victim.cachedRegion.VerID(), victim.cachedRegion.GetID())
 }

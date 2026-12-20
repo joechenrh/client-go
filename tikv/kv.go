@@ -69,7 +69,6 @@ import (
 	"github.com/tikv/client-go/v2/util/intest"
 	pd "github.com/tikv/pd/client"
 	"github.com/tikv/pd/client/clients/gc"
-	"github.com/tikv/pd/client/constants"
 	pdhttp "github.com/tikv/pd/client/http"
 	"github.com/tikv/pd/client/opt"
 	"github.com/tikv/pd/client/pkg/caller"
@@ -202,6 +201,7 @@ type KVStore struct {
 	refreshTasks sync.Map
 
 	preInit       kvStorePreInitOptions
+	tsoGroup      *sharedTSOGroup
 	shared        *SharedCluster // Non-nil when the store borrows cluster resources.
 	lazySafePoint *lazyTxnSafePointState
 }
@@ -432,28 +432,13 @@ func NewKVStore(
 
 	var o oracle.Oracle
 	if store.shared != nil {
-		if meta := codec.GetKeyspaceMeta(); meta != nil {
-			ksGroupID := constants.DefaultKeyspaceGroupID
-			if rawGroupID := meta.GetConfig()[constants.TSOKeyspaceGroupIDKey]; rawGroupID != "" {
-				id, err := strconv.ParseUint(rawGroupID, 10, 32)
-				if err != nil {
-					cancel()
-					return nil, errors.Wrapf(err, "keyspace %q has invalid %s %q",
-						meta.GetName(), constants.TSOKeyspaceGroupIDKey, rawGroupID)
-				}
-				ksGroupID = uint32(id)
-			}
-			sharedGroupID := constants.DefaultKeyspaceGroupID
-			if sd := pdClient.GetServiceDiscovery(); sd != nil {
-				sharedGroupID = sd.GetKeyspaceGroupID()
-			}
-			if ksGroupID != sharedGroupID {
-				cancel()
-				return nil, errors.Errorf("keyspace %q %s %d does not match the shared oracle's TSO keyspace group %d",
-					meta.GetName(), constants.TSOKeyspaceGroupIDKey, ksGroupID, sharedGroupID)
-			}
+		group, err := store.shared.acquireTSOGroup(codec.GetKeyspaceMeta())
+		if err != nil {
+			cancel()
+			return nil, err
 		}
-		o = store.shared.oracle
+		store.tsoGroup = group
+		o = group.oracle
 	} else {
 		var err error
 		o, err = oracles.NewPdOracle(pdClient, &oracles.PDOracleOptions{
@@ -474,9 +459,7 @@ func NewKVStore(
 	store.oracle = o
 	defer func() {
 		if retErr != nil {
-			if store.shared == nil {
-				store.oracle.Close()
-			}
+			store.releaseOracle()
 			if store.regionCache != nil {
 				store.regionCache.Close()
 			}
@@ -524,9 +507,12 @@ func NewKVStore(
 
 // NewPDClient returns an unwrapped pd client.
 func NewPDClient(pdAddrs []string) (pd.Client, error) {
+	return newPDClient(pdAddrs, pd.NewAPIContextV1())
+}
+
+func newPDClient(pdAddrs []string, api pd.APIContext) (pd.Client, error) {
 	cfg := config.GetGlobalConfig()
-	// init pd-client
-	pdCli, err := pd.NewClient(
+	pdCli, err := pd.NewClientWithAPIContext(context.Background(), api,
 		caller.Component("client-go"),
 		pdAddrs, pd.SecurityOption{
 			CAPath:   cfg.Security.ClusterSSLCA,
@@ -634,17 +620,25 @@ func (s *KVStore) GetSnapshot(ts uint64) *txnsnapshot.KVSnapshot {
 	return snapshot
 }
 
+func (s *KVStore) releaseOracle() {
+	if s.shared != nil {
+		s.shared.releaseTSOGroup(s.tsoGroup)
+	} else {
+		s.oracle.Close()
+	}
+}
+
 // Close store
 func (s *KVStore) Close() error {
+	if s.close.Swap(true) {
+		return nil
+	}
 	defer s.gP.Close()
-	s.close.Store(true)
 	s.cancel()
 	s.stopRefreshTasks()
 	s.wg.Wait()
 
-	if s.shared == nil {
-		s.oracle.Close()
-	}
+	s.releaseOracle()
 	if s.txnLatches != nil {
 		s.txnLatches.Close()
 	}

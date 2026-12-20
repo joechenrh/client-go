@@ -554,3 +554,53 @@ func TestSharedRegionCacheAdaptiveGC(t *testing.T) {
 	require.Len(t, c.mu.regions, count-2)
 	require.Equal(t, count-2, c.mu.sorted.b.Len())
 }
+
+func TestSharedRegionCacheSampledEviction(t *testing.T) {
+	mu := newRegionIndexMu(nil, 32)
+	base := time.Now().Add(time.Hour).Unix()
+	insert := func(i byte, ttl int64) *Region {
+		r := &Region{ttl: ttl, meta: &metapb.Region{Id: uint64(i) + 1, StartKey: []byte{i}, EndKey: []byte{i + 1}}}
+		require.True(t, mu.insertRegionToCache(r, false, false))
+		return r
+	}
+	hot := insert(0, base)
+	for i := byte(1); i < 32; i++ {
+		insert(i, base+100)
+	}
+	require.True(t, hot.checkRegionCacheTTL(base))
+	first := mu.sorted.SearchByKey([]byte{12}, false)
+	second := mu.sorted.SearchByKey([]byte{23}, false)
+	atomic.StoreInt64(&first.ttl, base+1)
+	atomic.StoreInt64(&second.ttl, base+2)
+	insert(32, base+300)
+	require.NotContains(t, mu.regions, first.VerID())
+	require.Equal(t, []byte{15}, mu.evictionCursor)
+	insert(33, base+300)
+	require.NotContains(t, mu.regions, second.VerID())
+	require.Equal(t, []byte{30}, mu.evictionCursor)
+	expired := mu.sorted.SearchByKey([]byte{3}, false)
+	atomic.StoreInt64(&expired.ttl, 0)
+	insert(34, base+300)
+	require.NotContains(t, mu.regions, expired.VerID())
+	require.Equal(t, []byte{3}, mu.evictionCursor)
+	require.Same(t, hot, mu.regions[hot.VerID()])
+}
+
+func TestSharedRegionCacheViewBounds(t *testing.T) {
+	raw := mocktikv.NewPDClient(mocktikv.NewCluster(nil))
+	defer raw.Close()
+	root := NewTestRegionCache()
+	defer root.Close()
+	pdClient, codec := newAPIv2CodecPDClient(t, raw, 42, "ks")
+	view := root.NewKeyspaceView(pdClient)
+	start, end := codec.EncodeRegionRange(nil, nil)
+	middle := codec.EncodeRegionKey([]byte("k"))
+	for _, lo := range [][]byte{nil, start, middle, end} {
+		for _, hi := range [][]byte{nil, start, middle, end} {
+			r := &Region{meta: &metapb.Region{StartKey: lo, EndKey: hi}}
+			_, _, err := codec.DecodeRegionRange(lo, hi)
+			require.Equal(t, err == nil, view.regionBelongsToView(r), "%x..%x", lo, hi)
+			require.Zero(t, testing.AllocsPerRun(100, func() { view.regionBelongsToView(r) }))
+		}
+	}
+}

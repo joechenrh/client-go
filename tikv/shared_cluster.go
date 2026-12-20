@@ -17,12 +17,14 @@ package tikv
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math"
 	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/pingcap/kvproto/pkg/keyspacepb"
 	"github.com/pingcap/kvproto/pkg/kvrpcpb"
 	"github.com/tikv/client-go/v2/internal/client"
 	"github.com/tikv/client-go/v2/internal/locate"
@@ -33,6 +35,7 @@ import (
 	"github.com/tikv/client-go/v2/tikvrpc"
 	"github.com/tikv/client-go/v2/util"
 	pd "github.com/tikv/pd/client"
+	"github.com/tikv/pd/client/constants"
 	pdhttp "github.com/tikv/pd/client/http"
 	"go.uber.org/zap"
 )
@@ -40,13 +43,16 @@ import (
 // SharedCluster owns the resources shared by keyspace stores.
 // Close all stores before closing the cluster.
 type SharedCluster struct {
-	pdClient     pd.Client
-	pdHTTPClient pdhttp.Client
-	rpcClient    Client
-	regionCache  *RegionCache
-	oracle       oracle.Oracle
-	safeTS       *SharedSafeTSCache
-	closed       atomic.Bool
+	pdClient             pd.Client
+	pdHTTPClient         pdhttp.Client
+	rpcClient            Client
+	regionCache          *RegionCache
+	oracleUpdateInterval time.Duration
+	newTSOClient         func(pd.APIContext) (pd.Client, error)
+	tsoMu                sync.Mutex
+	tsoOracles           map[uint32]*sharedTSOGroup
+	safeTS               *SharedSafeTSCache
+	closed               atomic.Bool
 }
 
 // NewSharedCluster takes ownership of the supplied clients, including on failure.
@@ -59,12 +65,15 @@ func NewSharedCluster(
 ) (*SharedCluster, error) {
 	sc := &SharedCluster{pdClient: pdClient, pdHTTPClient: pdHTTPClient, rpcClient: rpcClient}
 	sc.regionCache = newSharedRegionCache(pdClient, rpcClient, regionCacheOpts...)
-	o, err := oracles.NewPdOracle(pdClient, &oracles.PDOracleOptions{UpdateInterval: oracleUpdateInterval})
-	if err != nil {
+	if oracleUpdateInterval <= 0 {
 		_ = sc.Close()
-		return nil, err
+		return nil, errors.New("updateInterval must be > 0")
 	}
-	sc.oracle = o
+	sc.oracleUpdateInterval = oracleUpdateInterval
+	sc.tsoOracles = make(map[uint32]*sharedTSOGroup)
+	sc.newTSOClient = func(api pd.APIContext) (pd.Client, error) {
+		return newPDClient(pdClient.GetServiceDiscovery().GetServiceURLs(), api)
+	}
 	sc.safeTS = newSharedSafeTSCache(pdClient, pdHTTPClient, rpcClient, sc.regionCache)
 	return sc, nil
 }
@@ -72,8 +81,83 @@ func NewSharedCluster(
 // RegionCache returns the shared physical region cache.
 func (sc *SharedCluster) RegionCache() *RegionCache { return sc.regionCache }
 
-// Oracle returns the shared timestamp oracle.
-func (sc *SharedCluster) Oracle() oracle.Oracle { return sc.oracle }
+// Oracle returns the default group's oracle, or nil until its first store opens.
+func (sc *SharedCluster) Oracle() oracle.Oracle {
+	sc.tsoMu.Lock()
+	defer sc.tsoMu.Unlock()
+	if g := sc.tsoOracles[constants.DefaultKeyspaceGroupID]; g != nil {
+		return g.oracle
+	}
+	return nil
+}
+
+type sharedTSOGroup struct {
+	id           uint32
+	refs         int
+	oracle       oracle.Oracle
+	scopedClient pd.Client
+}
+
+func (g *sharedTSOGroup) close() {
+	g.oracle.Close()
+	if g.scopedClient != nil {
+		g.scopedClient.Close()
+	}
+}
+
+func (sc *SharedCluster) acquireTSOGroup(meta *keyspacepb.KeyspaceMeta) (*sharedTSOGroup, error) {
+	id := constants.DefaultKeyspaceGroupID
+	if raw := meta.GetConfig()[constants.TSOKeyspaceGroupIDKey]; raw != "" {
+		n, err := strconv.ParseUint(raw, 10, 32)
+		if err != nil {
+			return nil, fmt.Errorf("keyspace %q has invalid %s %q: %w", meta.GetName(), constants.TSOKeyspaceGroupIDKey, raw, err)
+		}
+		id = uint32(n)
+	}
+	sc.tsoMu.Lock()
+	defer sc.tsoMu.Unlock()
+	if sc.closed.Load() {
+		return nil, errors.New("shared cluster is closed")
+	}
+	if g := sc.tsoOracles[id]; g != nil {
+		g.refs++
+		return g, nil
+	}
+	g := &sharedTSOGroup{id: id, refs: 1}
+	client := sc.pdClient
+	if id != constants.DefaultKeyspaceGroupID {
+		// PD routes TSO requests by the client keyspace, independently of the region codec.
+		if meta.GetName() == "" {
+			return nil, errors.New("non-default TSO group requires a keyspace name")
+		}
+		scoped, err := sc.newTSOClient(pd.NewAPIContextV2(meta.GetName()))
+		if err != nil {
+			return nil, err
+		}
+		g.scopedClient = scoped
+		client = scoped
+	}
+	o, err := oracles.NewPdOracle(client, &oracles.PDOracleOptions{UpdateInterval: sc.oracleUpdateInterval})
+	if err != nil {
+		if g.scopedClient != nil {
+			g.scopedClient.Close()
+		}
+		return nil, err
+	}
+	g.oracle = o
+	sc.tsoOracles[id] = g
+	return g, nil
+}
+
+func (sc *SharedCluster) releaseTSOGroup(g *sharedTSOGroup) {
+	sc.tsoMu.Lock()
+	defer sc.tsoMu.Unlock()
+	g.refs--
+	if g.refs == 0 && g.scopedClient != nil && !sc.closed.Load() {
+		delete(sc.tsoOracles, g.id)
+		g.close()
+	}
+}
 
 // SafeTS returns the shared safe timestamp cache.
 func (sc *SharedCluster) SafeTS() *SharedSafeTSCache { return sc.safeTS }
@@ -105,9 +189,12 @@ func (sc *SharedCluster) Close() error {
 		return nil
 	}
 	sc.safeTS.Close()
-	if sc.oracle != nil {
-		sc.oracle.Close()
+	sc.tsoMu.Lock()
+	for _, g := range sc.tsoOracles {
+		g.close()
 	}
+	clear(sc.tsoOracles)
+	sc.tsoMu.Unlock()
 	sc.regionCache.Close()
 	if sc.pdHTTPClient != nil {
 		sc.pdHTTPClient.Close()
@@ -223,31 +310,21 @@ func (sc *SharedSafeTSCache) setMinSafeTS(txnScope string, safeTS uint64) {
 
 func (sc *SharedSafeTSCache) updateMinSafeTS(txnScope string, storeIDs []uint64) {
 	minSafeTS := uint64(math.MaxUint64)
-	if len(storeIDs) < 1 {
-		sc.setMinSafeTS(txnScope, 0)
-		return
-	}
 	for _, store := range storeIDs {
-		ok, safeTS := sc.getSafeTS(store)
-		if ok {
-			if safeTS != 0 && safeTS < minSafeTS {
-				minSafeTS = safeTS
-			}
-		} else {
-			minSafeTS = 0
-		}
+		_, ts := sc.getSafeTS(store)
+		minSafeTS = min(minSafeTS, ts)
 	}
-	if minSafeTS == math.MaxUint64 {
-		minSafeTS = 0
+	if isValidSafeTS(minSafeTS) && minSafeTS >= sc.GetMinSafeTS(txnScope) {
+		sc.setMinSafeTS(txnScope, minSafeTS)
 	}
-	sc.setMinSafeTS(txnScope, minSafeTS)
 }
 
 func (sc *SharedSafeTSCache) run() {
 	defer sc.wg.Done()
+	ctx := util.WithInternalSourceType(sc.ctx, util.InternalTxnGC)
+	sc.updateOnce(ctx)
 	t := time.NewTicker(safeTSUpdateInterval)
 	defer t.Stop()
-	ctx := util.WithInternalSourceType(sc.ctx, util.InternalTxnGC)
 	for {
 		select {
 		case <-ctx.Done():

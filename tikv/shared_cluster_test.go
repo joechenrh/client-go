@@ -20,6 +20,7 @@ import (
 	"runtime"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/pingcap/kvproto/pkg/keyspacepb"
@@ -34,14 +35,12 @@ import (
 	"github.com/tikv/pd/client/constants"
 	pdhttp "github.com/tikv/pd/client/http"
 	"github.com/tikv/pd/client/pkg/caller"
-	sd "github.com/tikv/pd/client/servicediscovery"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
 
 type mockKeyspacePD struct {
 	pd.Client
-	discovery     sd.ServiceDiscovery
 	ksByName      map[string]*keyspacepb.KeyspaceMeta
 	gcStateCalls  *atomic.Int32
 	txnSafePoints map[uint32]*atomic.Uint64
@@ -61,8 +60,6 @@ func (m *mockKeyspacePD) WithCallerComponent(c caller.Component) pd.Client {
 	view.Client = m.Client.WithCallerComponent(c)
 	return &view
 }
-
-func (m *mockKeyspacePD) GetServiceDiscovery() sd.ServiceDiscovery { return m.discovery }
 
 func (m *mockKeyspacePD) LoadKeyspace(_ context.Context, name string) (*keyspacepb.KeyspaceMeta, error) {
 	if meta, ok := m.ksByName[name]; ok {
@@ -274,13 +271,6 @@ func TestSharedClusterLazyTxnSafePointDegradation(t *testing.T) {
 	require.Equal(t, uint64(4000), aborted.TxnSafePoint)
 }
 
-type mockGroupDiscovery struct {
-	sd.ServiceDiscovery
-	groupID uint32
-}
-
-func (d mockGroupDiscovery) GetKeyspaceGroupID() uint32 { return d.groupID }
-
 func TestSharedClusterOracleKeyspaceGroup(t *testing.T) {
 	rpc, cluster, rawPD, err := testutils.NewMockTiKV("", nil)
 	require.NoError(t, err)
@@ -291,21 +281,16 @@ func TestSharedClusterOracleKeyspaceGroup(t *testing.T) {
 
 	for _, tc := range []struct {
 		name, group string
-		discovery   sd.ServiceDiscovery
 		wantErr     string
 	}{
-		{"empty", "", nil, ""},
-		{"zero", "0", nil, ""},
-		{"different", "1", nil, "shared oracle"},
-		{"malformed", "abc", nil, "abc"},
-		{"overflow", "4294967296", nil, "4294967296"},
-		{"matching discovery", "1", mockGroupDiscovery{groupID: 1}, ""},
-		{"different discovery", "", mockGroupDiscovery{groupID: 1}, "shared oracle"},
+		{"empty", "", ""},
+		{"zero", "0", ""},
+		{"malformed", "abc", "abc"},
+		{"overflow", "4294967296", "4294967296"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ksPD := &mockKeyspacePD{
-				Client:    rawPD,
-				discovery: tc.discovery,
+				Client: rawPD,
 				ksByName: map[string]*keyspacepb.KeyspaceMeta{
 					"foo": {
 						Name:     "foo",
@@ -332,6 +317,106 @@ func TestSharedClusterOracleKeyspaceGroup(t *testing.T) {
 			require.Same(t, sc.Oracle(), store.GetOracle())
 		})
 	}
+}
+
+func TestSharedClusterTSOGroups(t *testing.T) {
+	rpc, cluster, raw, err := testutils.NewMockTiKV("", nil)
+	require.NoError(t, err)
+	mocktikv.BootstrapWithSingleStore(cluster)
+	synctest.Test(t, func(t *testing.T) {
+		p := &mockKeyspacePD{
+			Client:        raw,
+			gcStateCalls:  new(atomic.Int32),
+			gcStateErr:    new(atomic.Pointer[error]),
+			txnSafePoints: map[uint32]*atomic.Uint64{1: {}, 2: {}, 3: {}},
+			ksByName:      map[string]*keyspacepb.KeyspaceMeta{},
+		}
+		for i, name := range []string{"a", "b", "c"} {
+			meta := &keyspacepb.KeyspaceMeta{Name: name, Keyspace: &keyspacepb.KeyspaceMeta_Id{Id: uint32(i + 1)}}
+			if i > 0 {
+				meta.Config = map[string]string{constants.TSOKeyspaceGroupIDKey: "7"}
+			}
+			p.ksByName[name] = meta
+		}
+		sc, err := NewSharedCluster(p, nil, rpc, defaultOracleUpdateInterval)
+		require.NoError(t, err)
+		defer sc.Close()
+		require.Nil(t, sc.Oracle())
+		var opens int
+		var closes atomic.Int32
+		sc.newTSOClient = func(api pd.APIContext) (pd.Client, error) {
+			require.Equal(t, pd.V2, api.GetAPIVersion())
+			require.Equal(t, "b", api.GetKeyspaceName())
+			opens++
+			return &mockKeyspacePD{Client: mocktikv.NewPDClient(cluster), closes: &closes}, nil
+		}
+		open := func(name string) (*KVStore, error) {
+			codec, err := NewCodecPDClientWithKeyspace(ModeTxn, p, name)
+			require.NoError(t, err)
+			return sc.OpenKeyspaceStore(name, codec, rpc)
+		}
+		a, err := open("a")
+		require.NoError(t, err)
+		b, err := open("b")
+		require.NoError(t, err)
+		c, err := open("c")
+		require.NoError(t, err)
+		require.Equal(t, 1, opens)
+		require.Same(t, b.GetOracle(), c.GetOracle())
+		require.NotSame(t, a.GetOracle(), b.GetOracle())
+		require.Same(t, a.shared.RegionCache(), b.shared.RegionCache())
+		require.Same(t, a.shared.RPCClient(), b.shared.RPCClient())
+		require.Equal(t, 2, sc.tsoOracles[7].refs)
+		require.NoError(t, b.Close())
+		require.NoError(t, b.Close())
+		require.Equal(t, 1, sc.tsoOracles[7].refs)
+		require.Zero(t, closes.Load())
+		_, err = c.CurrentTimestamp(oracle.GlobalTxnScope)
+		require.NoError(t, err)
+		require.NoError(t, c.Close())
+		require.NotContains(t, sc.tsoOracles, uint32(7))
+		require.Equal(t, int32(1), closes.Load())
+		require.NoError(t, a.Close())
+		require.Zero(t, sc.tsoOracles[0].refs)
+		unavailable := status.Error(codes.Unimplemented, "unsupported")
+		p.gcStateErr.Store(&unavailable)
+		_, err = open("b")
+		require.ErrorContains(t, err, "PD GetGCState API is unavailable")
+		require.NotContains(t, sc.tsoOracles, uint32(7))
+		require.Equal(t, int32(2), closes.Load())
+		require.NoError(t, sc.Close())
+		require.Empty(t, sc.tsoOracles)
+	})
+}
+
+func TestSharedSafeTSInitialRefresh(t *testing.T) {
+	rpc, cluster, raw, err := testutils.NewMockTiKV("", nil)
+	require.NoError(t, err)
+	mocktikv.BootstrapWithSingleStore(cluster)
+	defer raw.Close()
+	defer rpc.Close()
+	cache := newSharedRegionCache(raw, rpc)
+	defer cache.Close()
+	synctest.Test(t, func(t *testing.T) {
+		safe := newSharedSafeTSCache(raw, &countedHTTPClient{}, rpc, cache)
+		defer safe.Close()
+		synctest.Wait()
+		require.Equal(t, uint64(1), safe.GetMinSafeTS(oracle.GlobalTxnScope))
+	})
+}
+
+func TestSharedSafeTSMonotonic(t *testing.T) {
+	var cache SharedSafeTSCache
+	const scope = oracle.GlobalTxnScope
+	cache.setSafeTS(1, 200)
+	for _, tc := range []struct{ report, want uint64 }{{100, 100}, {0, 100}, {80, 100}, {250, 200}} {
+		cache.setSafeTS(2, tc.report)
+		cache.updateMinSafeTS(scope, []uint64{1, 2})
+		require.Equal(t, tc.want, cache.GetMinSafeTS(scope))
+	}
+	cache.updateMinSafeTS(scope, []uint64{3})
+	cache.updateMinSafeTS(scope, nil)
+	require.Equal(t, uint64(200), cache.GetMinSafeTS(scope))
 }
 
 type countedRPCClient struct {

@@ -51,7 +51,13 @@ func (c *RegionCache) NewKeyspaceView(pdClient pd.Client) *RegionCache {
 	if codecPDClient, ok := pdClient.(*CodecPDClient); ok {
 		codec = codecPDClient.GetCodec()
 	}
+	var start, end []byte
+	if codec.GetAPIVersion() == kvrpcpb.APIVersion_V2 {
+		start, end = codec.EncodeRegionRange(nil, nil)
+	}
 	return &RegionCache{
+		viewStart:                     start,
+		viewEnd:                       end,
 		shared:                        root,
 		pdClient:                      pdClient.WithCallerComponent("region-cache"),
 		codec:                         codec,
@@ -64,11 +70,9 @@ func (c *RegionCache) NewKeyspaceView(pdClient pd.Client) *RegionCache {
 }
 
 func (c *RegionCache) regionBelongsToView(r *Region) bool {
-	if c.shared == nil || c.codec == nil {
-		return true
-	}
-	_, _, err := c.codec.DecodeRegionRange(r.StartKey(), r.EndKey())
-	return err == nil
+	// A physical region can span multiple keyspaces. An empty end is unbounded.
+	return len(c.viewEnd) == 0 || (bytes.Compare(r.StartKey(), c.viewEnd) < 0 &&
+		(len(r.EndKey()) == 0 || bytes.Compare(r.EndKey(), c.viewStart) > 0))
 }
 
 func (c *RegionCache) isV2View() bool {
@@ -292,10 +296,11 @@ func (c *RegionCache) batchLoadRegionsWithKeyRangesShared(bo *retry.Backoffer, k
 }
 
 func (c *RegionCache) getTiKVRPCContextShared(bo *retry.Backoffer, id RegionVerID, replicaRead kv.ReplicaReadType, followerStoreSeed uint32, opts ...StoreSelectorOption) (*RPCContext, error) {
-	if r := c.getPhysicalRegionWithRLock(id); r == nil || !c.regionBelongsToView(r) {
+	r := c.getPhysicalRegionWithRLock(id)
+	if r == nil || !c.regionBelongsToView(r) {
 		return nil, nil
 	}
-	ctx, err := c.shared.GetTiKVRPCContext(bo, id, replicaRead, followerStoreSeed, opts...)
+	ctx, err := c.shared.tiKVRPCContextForRegion(bo, r, replicaRead, followerStoreSeed, opts...)
 	if err != nil || ctx == nil {
 		return ctx, err
 	}
