@@ -24,12 +24,15 @@ import (
 	"time"
 
 	"github.com/pingcap/kvproto/pkg/keyspacepb"
+	"github.com/pingcap/kvproto/pkg/kvrpcpb"
+	"github.com/pingcap/kvproto/pkg/metapb"
 	"github.com/stretchr/testify/require"
 	"github.com/tikv/client-go/v2/config/retry"
 	tikverr "github.com/tikv/client-go/v2/error"
 	"github.com/tikv/client-go/v2/internal/mockstore/mocktikv"
 	"github.com/tikv/client-go/v2/oracle"
 	"github.com/tikv/client-go/v2/testutils"
+	"github.com/tikv/client-go/v2/tikvrpc"
 	pd "github.com/tikv/pd/client"
 	"github.com/tikv/pd/client/clients/gc"
 	"github.com/tikv/pd/client/constants"
@@ -554,4 +557,16 @@ func TestSharedClusterConstructionFailure(t *testing.T) {
 	require.Equal(t, int32(1), p.closes.Load())
 	require.Equal(t, int32(1), r.closes.Load())
 	require.Equal(t, int32(1), h.closes.Load())
+}
+
+func TestResourceControlInfoAdapters(t *testing.T) {
+	req := tikvrpc.NewRequest(tikvrpc.CmdScan, &kvrpcpb.ScanRequest{})
+	req.Context.Peer = &metapb.Peer{StoreId: 42}
+	info := NewResourceControlRequestInfo(req)
+	require.Equal(t, uint64(42), info.StoreID())
+	require.False(t, info.IsWrite())
+
+	scan := &kvrpcpb.ScanResponse{Pairs: []*kvrpcpb.KvPair{{Value: []byte("value")}}}
+	resp := NewResourceControlResponseInfo(&tikvrpc.Response{Resp: scan})
+	require.Equal(t, uint64(scan.Size()), resp.ReadBytes())
 }

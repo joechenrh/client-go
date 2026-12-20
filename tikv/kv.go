@@ -56,6 +56,7 @@ import (
 	"github.com/tikv/client-go/v2/internal/latch"
 	"github.com/tikv/client-go/v2/internal/locate"
 	"github.com/tikv/client-go/v2/internal/logutil"
+	"github.com/tikv/client-go/v2/internal/resourcecontrol"
 	"github.com/tikv/client-go/v2/kv"
 	"github.com/tikv/client-go/v2/metrics"
 	"github.com/tikv/client-go/v2/oracle"
@@ -1110,6 +1111,16 @@ func EnableResourceControl() {
 // DisableResourceControl disables the resource control.
 func DisableResourceControl() {
 	client.ResourceControlSwitch.Store(false)
+}
+
+// NewResourceControlRequestInfo adapts a TiKV request for resource-group accounting.
+func NewResourceControlRequestInfo(req *tikvrpc.Request) resourceControlClient.RequestInfo {
+	return resourcecontrol.MakeRequestInfo(req)
+}
+
+// NewResourceControlResponseInfo adapts a TiKV response for resource-group accounting.
+func NewResourceControlResponseInfo(resp *tikvrpc.Response) resourceControlClient.ResponseInfo {
+	return resourcecontrol.MakeResponseInfo(resp)
 }
 
 // SetResourceControlInterceptor sets the interceptor for resource control.
